@@ -1,11 +1,15 @@
 extends Node
-## Sfx.play("hit") picks a random hit_1..3 and varies the pitch. Music crossfades between two synced layers.
+## Sfx.play("hit") picks a random hit_1..3 and varies the pitch. Sfx.track("boss") crossfades to another song.
 
 var _streams := {}
 var _pool: Array[AudioStreamPlayer] = []
 var _last := {}
-var _explore := AudioStreamPlayer.new()
-var _combat := AudioStreamPlayer.new()
+const LOUD := {"explore": 0.55, "combat": 0.6, "stage_1": 0.42, "stage_2": 0.42, "boss": 0.45, "camp": 0.5}
+var _tracks := {}
+var _fade := {}
+var _now := ""
+var _soft := false
+var _muffle := AudioEffectLowPassFilter.new()
 var _intensity := 0.0
 var _want := 0.0
 
@@ -28,25 +32,47 @@ func _ready() -> void:
 		var p := AudioStreamPlayer.new()
 		add_child(p)
 		_pool.append(p)
-	for pair in [[_explore, "explore"], [_combat, "combat"]]:
-		var m: AudioStreamOggVorbis = load("res://assets/music/%s.ogg" % pair[1])
+	AudioServer.add_bus()
+	AudioServer.set_bus_name(1, "Music")
+	_muffle.cutoff_hz = 20000
+	AudioServer.add_bus_effect(1, _muffle)
+	for n: String in ["explore", "combat", "stage_1", "stage_2", "boss", "camp"]:
+		var m: AudioStreamOggVorbis = load("res://assets/music/%s.ogg" % n)
 		m.loop = true
-		pair[0].stream = m
-		pair[0].volume_db = -60
-		add_child(pair[0])
-	_explore.play()
-	_combat.play()
+		var p := AudioStreamPlayer.new()
+		p.stream = m
+		p.bus = "Music"
+		p.volume_db = -80
+		add_child(p)
+		_tracks[n] = p
+	track("camp")
 
 
 func _process(_d: float) -> void:
 	_intensity = move_toward(_intensity, _want, 0.02)
+	_muffle.cutoff_hz = lerpf(1400.0, 20000.0, _intensity * _intensity) if _soft else 20000.0
 	var vol: float = Settings.data.music
-	_explore.volume_db = linear_to_db(maxf(vol * 0.55, 0.0001))
-	_combat.volume_db = linear_to_db(maxf(vol * 0.6 * _intensity, 0.0001))
+	for n: String in _tracks:
+		var p: AudioStreamPlayer = _tracks[n]
+		var on := 1.0 if n == _now or (n == "combat" and _now == "explore") else 0.0
+		_fade[n] = move_toward(_fade.get(n, 0.0), on, 0.025)
+		var v: float = _fade[n] * vol * LOUD[n]
+		if n == "combat": v *= _intensity
+		elif _soft and n != "explore": v *= lerpf(0.62, 1.0, _intensity)
+		if on > 0.0 and not p.playing: p.play() # explore and combat start on the same frame, so they stay in step
+		elif on == 0.0 and _fade[n] <= 0.0 and p.playing: p.stop()
+		p.volume_db = linear_to_db(maxf(v, 0.0001))
 
 
+## Quiet and muffled between fights, wide open during them.
 func music(intensity: float) -> void:
 	_want = intensity
+
+
+## explore (with its own combat layer), stage_1, stage_2, boss or camp
+func track(n: String, soft := false) -> void:
+	_now = n
+	_soft = soft
 
 
 func play(n: String, vol := 1.0, pitch := 1.0, vary := 0.08) -> void:

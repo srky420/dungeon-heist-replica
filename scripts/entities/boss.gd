@@ -11,11 +11,11 @@ var angry := false
 
 func setup(g: Game, id_: String, _elite := false) -> void:
 	super.setup(g, id_, false)
-	max_hp = float(e.hp) * (0.3 + 0.7 * game.team_size()) * float(Session.plan().boss)
+	max_hp = float(e.hp) * (1.3 + 0.3 * game.danger) * (1.0 + 0.12 * (game.danger - 1)) * (1.0 + 0.15 * Session.curse) * (0.2 + 0.7 * game.team_size()) * float(Session.plan().boss)
 	hp = max_hp
 	radius = 13.0
 	kb_mult = 0.06
-	scale = Vector2(1.25, 1.25) if id == "big_demon" else Vector2(1.1, 1.1)
+	scale = Vector2.ONE * float(e.get("size", 1.1))
 	state = "intro"
 
 
@@ -44,7 +44,7 @@ func on_hurt(dir: Vector2, kb: float, _stun: float) -> void:
 func _brain(d: float) -> void:
 	pt += d
 	tick -= d
-	var rate := 1.3 if angry else 1.0
+	var rate := rate()
 	match state:
 		"intro":
 			vel = Vector2.ZERO
@@ -70,12 +70,12 @@ func _brain(d: float) -> void:
 				has_hit = {}
 				Sfx.play("roar", 0.5, 1.5)
 		"charge":
-			vel = atk_dir * 260.0 * rate
+			vel = atk_dir * 285.0 * rate
 			_contact(17.0)
 			if randf() < 0.6: game.fx.dust(position, 2)
 			game.smash_props(position, 18.0, atk_dir)
 			var m := game.dungeon.move(position, vel * d, 7.0)
-			if m[1] or m[2] or pt > 1.0:
+			if m[1] or m[2] or pt > 1.1:
 				vel = Vector2.ZERO
 				if m[1] or m[2]:
 					Juice.shake(0.6, atk_dir)
@@ -103,6 +103,54 @@ func _brain(d: float) -> void:
 					_shot(Vector2.from_angle(pt * 2.1 + i * TAU / 3), 92.0)
 				Sfx.play("fireball", 0.25, 1.3)
 			if pt > (3.6 if angry else 2.6): _next()
+		"rockfall": # the ceiling comes down around whoever stands still
+			vel = Vector2.ZERO
+			if tick <= 0.0 and count > 0:
+				tick = 0.32 / rate
+				count -= 1
+				var p := game.living()
+				if not p.is_empty():
+					var q: Vector2 = (p.pick_random() as Player).position + Vector2.from_angle(randf() * TAU) * randf_range(0, 46)
+					game.delayed_blast(q, 27.0, 1.0 / rate, 2, self, Color(e.shot))
+				squash = Vector2(1.12, 0.9)
+				Juice.shake(0.2)
+			elif count <= 0 and pt > 1.0: _next()
+		"roots": # a line of eruptions races toward you
+			vel = Vector2.ZERO
+			if tick <= 0.0 and count > 0:
+				tick = 0.5 / rate
+				count -= 1
+				atk_dir = (target.position - position).normalized()
+				for i in 9:
+					game.delayed_blast(position + atk_dir * (28.0 + i * 24.0), 15.0, (0.55 + i * 0.09) / rate, 1, self, Color(e.shot))
+				squash = Vector2(0.85, 1.2)
+				Sfx.play("wood", 0.7, 0.6)
+			elif count <= 0 and pt > 0.8: _next()
+		"spin": # keep away, or dash through and hit it when it gets dizzy
+			vel = vel.lerp(_toward(target.position, d) * 105.0 * rate, minf(d * 2.5, 1.0))
+			if tick <= 0.0:
+				tick = 0.17
+				has_hit = {}
+				game.fx.slash(center(), randf() * TAU, 44.0, TAU * 0.9, 1.0, Color(e.shot))
+				atk_dir = Vector2.ZERO
+				_contact(38.0)
+				game.smash_props(position, 34.0, Vector2.UP)
+				Sfx.play("swing", 0.6, 0.6)
+			if pt > 2.6:
+				vel = Vector2.ZERO
+				stagger = 0.0
+				game.fx.text(position + Vector2(0, -46), "DIZZY", Art.GOLD, 16, 1.2)
+				_next(1.6)
+		"fan":
+			vel = Vector2.ZERO
+			if tick <= 0.0 and count > 0:
+				tick = 0.5 / rate
+				count -= 1
+				var a := (target.center() - center()).angle()
+				for i in 7: _shot(Vector2.from_angle(a + (i - 3) * 0.2), 125.0)
+				Sfx.play("fireball", 0.8, 0.8)
+				squash = Vector2(1.2, 0.85)
+			elif count <= 0 and pt > 0.5: _next()
 		"bombs":
 			vel = Vector2.ZERO
 			if tick <= 0.0 and count > 0:
@@ -133,6 +181,11 @@ func _brain(d: float) -> void:
 					else: _next(0.4)
 
 
+## Everything the boss does runs on this clock: slower at a relaxed pace, quicker once it's angry.
+func rate() -> float:
+	return (1.25 if angry else 1.0) / Pace.v("wind")
+
+
 func _go2(s: String) -> void:
 	go(s)
 	pt = 0.0
@@ -150,16 +203,16 @@ func _begin(p: String, first := true) -> void:
 	match p:
 		"slam":
 			if first: count = 2 if angry else 1
-			game.fx.warn(position, 50.0, 0.7 / (1.3 if angry else 1.0))
+			game.fx.warn(position, 50.0, 0.7 / rate())
 			squash = Vector2(0.8, 1.3)
 			_go2("slam_w")
 		"charge":
 			if first: count = 3 if angry else 2
-			game.fx.line(position, position + atk_dir * 210.0, Color("ff4a3a"), 20.0, 0.6, true)
+			game.fx.line(position, position + atk_dir * 210.0, Color("ff4a3a"), 20.0, 0.65 / rate(), true)
 			_go2("charge_w")
 		"summon":
 			Sfx.play("roar", 0.6, 1.2)
-			for i in (2 + game.team_size() + (1 if angry else 0)):
+			for i in (1 + game.team_size() + (1 if angry else 0)):
 				game.telegraph_spawn(e.add, game.dungeon.random_spot(game.dungeon.gen.rooms[room], game.rng, 3), room, 0.7)
 			_next(0.3)
 		"ring":
@@ -171,11 +224,23 @@ func _begin(p: String, first := true) -> void:
 		"leap":
 			if first: count = 3 if angry else 2
 			jump = 0.0
-			jump_to = target.position
+			jump_to = target.position if not game.dungeon.solid_at(target.position) else position
 			game.fx.warn(jump_to, 46.0, 1.05)
 			_go2("leap")
 		"spiral":
 			_go2("spiral")
+		"rockfall":
+			count = 12 if angry else 8
+			_go2("rockfall")
+		"roots":
+			count = 4 if angry else 2
+			_go2("roots")
+		"spin":
+			Sfx.play("roar", 0.6, 1.3)
+			_go2("spin")
+		"fan":
+			count = 4 if angry else 3
+			_go2("fan")
 
 
 func _volley(n: int, speed: float, off: float) -> void:
@@ -188,7 +253,7 @@ func _shot(dir: Vector2, speed: float) -> void:
 	p.hearts = 1
 	p.position = center() + dir * 14.0
 	p.size = 4.5
-	p.col = {"big_zombie": Color("a8e05a"), "ogre": Color("ffb03a")}.get(id, Color("ff6a3a"))
+	p.col = Color(e.shot)
 
 
 ## Bosses get a drawn-out, screen-filling death.

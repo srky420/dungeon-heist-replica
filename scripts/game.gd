@@ -6,11 +6,12 @@ enum Phase { EXPLORE, FINALE, OVER }
 
 const VIEW := Vector2(640, 360)
 const MIN_ZOOM := 0.95
-const FINALE_TIME := 60.0
+const FINALE_TIME := 90.0
 
 var phase := Phase.EXPLORE
 var pvp := false
 var floor_num := 1
+var danger := 1 ## how hard this level hits; usually the floor number
 var theme := {}
 var rng := RandomNumberGenerator.new()
 var dungeon: Dungeon
@@ -22,7 +23,7 @@ var post: ShaderMaterial
 var players: Array[Player] = []
 var enemies: Array[Enemy] = []
 var props: Array = []
-var chests: Array = []
+var usables: Array = [] ## chests, shrines, altars: anything with can_use(), prompt() and use()
 var pickups: Array[Pickup] = []
 var gates := {} ## room id -> Array[Props.Gate]
 var exit: Props.Exit
@@ -35,6 +36,9 @@ var room_calm := true
 var input_locked := false
 var finale_t := 0.0
 var truce_t := 0.0
+var truce := false ## the crew is in the vault and nobody has betrayed anybody yet
+var traitor: Player
+var angel_used := false
 var _modulate := CanvasModulate.new()
 var _kill_streak := 0
 var _kill_t := 0.0
@@ -74,14 +78,15 @@ func _ready() -> void:
 func load_floor(n: int) -> void:
 	floor_num = n
 	Session.floor_num = n
-	theme = Bestiary.FLOORS[n]
+	danger = Session.danger()
+	theme = Session.theme()
 	rng.seed = Session.floor_seed() + 1
 	_modulate.color = Color(theme.amb)
 	if world:
 		world.queue_free()
 		dungeon.queue_free()
 	fx.clear()
-	for a: Array in [players, enemies, props, chests, pickups, waves]:
+	for a: Array in [players, enemies, props, usables, pickups, waves]:
 		a.clear()
 	gates.clear()
 	_lost.clear()
@@ -90,10 +95,13 @@ func load_floor(n: int) -> void:
 	pending = 0
 	room_calm = true
 	phase = Phase.EXPLORE
+	truce = false
+	traitor = null
+	angel_used = false
 	pvp = Session.betrayal_anytime
 	dungeon = Dungeon.new()
 	add_child(dungeon)
-	dungeon.build(DungeonGen.new().generate(Session.floor_seed(), n, Session.plan()), theme)
+	dungeon.build(DungeonGen.new().generate(Session.floor_seed(), Session.plan(), Session.is_last_floor()), theme)
 	world = Node2D.new()
 	world.y_sort_enabled = true
 	add_child(world)
@@ -104,9 +112,10 @@ func load_floor(n: int) -> void:
 		if not s.alive:
 			s.alive = true
 			s.hp = maxi(s.max_hp / 2, 2)
-		if Session.length < 2: # short heists skip most healing, so rest up on the stairs
-			s.hp = s.max_hp
-			if s.potion == "": s.potion = "red"
+		s.hp = mini(s.hp + 2, s.max_hp) # the stairs are a breather
+		if Session.players().size() == 1: # nobody to pick you up, so you get one free save per level
+			s.second_wind = mini(s.second_wind + 1, 2)
+		if s.potion == "": s.potion = "red"
 		if s.weapons.is_empty(): # left everything upstairs: scrounge something, or the run is unwinnable
 			s.weapons = [Weapons.make("rusty_sword", 0)]
 			s.active = 0
@@ -119,33 +128,65 @@ func load_floor(n: int) -> void:
 	cam.position = start
 	cam.zoom = Vector2(1.5, 1.5)
 	cam.reset_physics_interpolation()
+	Sfx.track(theme.music, true)
 	Sfx.music(0.0)
-	hud.banner(theme.n, "FLOOR %d OF %d" % [n, Session.FLOORS] if Session.length > 0 else "STRAIGHT TO THE LAST BOSS", Art.GOLD, 2.4)
+	var sub := "LEVEL %d OF %d" % [n, Session.floors()] if Session.floors() > 1 else "STRAIGHT TO THE LAST BOSS"
+	if Session.curse > 0: sub += "   -   SOMEBODY'S GREED WOKE IT UP"
+	hud.banner(theme.n, sub, Art.GOLD, 2.6)
 	hud.fade(false)
 
 
 func _decorate() -> void:
 	var g := dungeon.gen
+	var stone := Color(theme.stone[4]).lerp(Color.WHITE, 0.55)
+	for d: Array in g.decor:
+		var room: DungeonGen.Room = g.rooms[d[2]]
+		match d[0]:
+			"pillar":
+				var o := Props.Pillar.new()
+				o.setup(self, d[1], stone)
+				world.add_child(o)
+			"torch":
+				var o := Props.FloorTorch.new()
+				o.setup(dungeon.pos_of(d[1]), Color(theme.light))
+				world.add_child(o)
+			"crate": _crate(d[1])
+			"spikes":
+				var o := Props.Spikes.new()
+				o.setup(self, dungeon.pos_of(d[1]), room.id * 0.7 + (d[1].x / 3) * 0.6)
+				world.add_child(o)
 	for r in g.rooms:
-		if r.type in ["combat", "elite", "boss"]:
+		var c := dungeon.pos_of(r.center())
+		if r.locks():
 			gates[r.id] = []
-			for c: Array in r.gates:
+			for q: Array in r.gates:
 				var gate := Props.Gate.new()
-				gate.setup(self, c)
+				gate.setup(self, q)
 				world.add_child(gate)
 				gates[r.id].append(gate)
 		_wall_deco(r)
 		match r.type:
 			"treasure":
-				var c := Props.Chest.new()
-				c.setup(self, dungeon.pos_of(r.center()), "gold")
-				world.add_child(c)
-				_crates(r, 5)
-			"shop": _shop(r)
-			"start": _crates(r, 2)
+				var o := Props.Chest.new()
+				o.setup(self, c, "gold")
+				world.add_child(o)
+			"shrine":
+				var o := Props.Shrine.new()
+				o.setup(self, c)
+				world.add_child(o)
+			"challenge":
+				var o := Props.Altar.new()
+				o.setup(self, dungeon.pos_of(dungeon.nearest_free(r.center())), r)
+				world.add_child(o)
+			"camp":
+				var o := Props.Campfire.new()
+				o.setup(self, c + Vector2(44, 6))
+				world.add_child(o)
+				_shop(c + Vector2(-44, -26))
+			"fight": _loose_crates(r, rng.randi_range(1, 4))
 			"boss":
 				exit = Props.Exit.new()
-				if floor_num == Session.FLOORS:
+				if Session.is_last_floor():
 					exit_door_pos = _door_spot(r)
 					exit.setup(self, exit_door_pos + Vector2(0, 46), true)
 					for top in [false, true]:
@@ -156,17 +197,29 @@ func _decorate() -> void:
 						v.z_index = 6 if top else -13
 						world.add_child(v)
 				else:
-					exit.setup(self, dungeon.pos_of(r.center()), false)
+					exit.setup(self, c, false)
 				world.add_child(exit)
-			_:
-				_crates(r, rng.randi_range(2, 6))
-				if rng.randf() < 0.35 and floor_num > 0:
-					_spikes(r)
-	for i in g.region.size(): # torches along corridors
-		if g.region[i] >= 100 and rng.randf() < 0.035:
-			var c := Vector2i(i % g.w, i / g.w)
-			if not g.at(c + Vector2i.UP):
-				_deco("torch", c + Vector2i.UP)
+		_mark(r)
+	for i in g.region.size(): # a few torches along the halls
+		if g.region[i] >= 100 and rng.randf() < 0.05:
+			var q := Vector2i(i % g.w, i / g.w)
+			if g.val(q + Vector2i.UP) == DungeonGen.ROCK and g.val(q + Vector2i(0, -2)) == DungeonGen.ROCK:
+				_deco("torch", q + Vector2i.UP)
+
+
+## An icon on the floor outside every special room: detours should be a choice, not a surprise.
+func _mark(r: DungeonGen.Room) -> void:
+	var m: Array = {"treasure": ["loot_yellow", Art.GOLD], "shrine": ["icon_skullking", Color("ff7a7a")], "challenge": ["icon_dagger", Color("d17bff")],
+		"camp": ["fire_anim_f0", Color("ffb066")], "boss": ["icon_skull", Art.RED]}.get(r.type, [])
+	if m.is_empty():
+		return
+	for q: Array in r.gates:
+		var mid: Vector2i = q[q.size() / 2]
+		var out := mid - r.center()
+		var step := Vector2i(signi(out.x), 0) if absi(mid.x - r.center().x) >= r.rect.size.x / 2 else Vector2i(0, signi(out.y))
+		var k := Props.Marker.new()
+		k.setup(dungeon.pos_of(mid + step), m[0], m[1])
+		world.add_child(k)
 
 
 func _deco(kind: String, c: Vector2i) -> void:
@@ -177,59 +230,48 @@ func _deco(kind: String, c: Vector2i) -> void:
 
 func _wall_deco(r: DungeonGen.Room) -> void:
 	var y := r.rect.position.y - 1
-	var x := r.rect.position.x + 2
 	var k := 0
-	while x < r.rect.end.x - 2:
+	for x in range(r.rect.position.x + 2, r.rect.end.x - 2, 4):
 		var c := Vector2i(x, y)
 		var clear := true
 		for dx in [-1, 0, 1]:
-			clear = clear and not dungeon.gen.at(c + Vector2i(dx, 0)) and dungeon.gen.at(c + Vector2i(dx, 1))
+			clear = clear and dungeon.gen.val(c + Vector2i(dx, 0)) == DungeonGen.ROCK and dungeon.gen.at(c + Vector2i(dx, 1))
 		if clear:
-			var kinds: Array = [["goo", "red", "torch", "yellow"], ["goo", "blue", "torch", "green"], ["blue", "goo", "torch", "blue"], ["red", "red", "torch", "yellow"]][floor_num % 4]
+			var kinds: Array = theme.deco
 			_deco("torch" if k % 2 == 0 else kinds[rng.randi() % kinds.size()], c)
 		k += 1
-		x += 4
 
 
-func _crates(r: DungeonGen.Room, n: int) -> void:
+func _crate(c: Vector2i) -> void:
+	if dungeon.solid(c):
+		return
+	var b := Props.Crate.new()
+	b.setup(self, c)
+	world.add_child(b)
+	props.append(b)
+
+
+func _loose_crates(r: DungeonGen.Room, n: int) -> void:
 	for i in n:
-		var inner := r.rect
-		var c := Vector2i(rng.randi_range(inner.position.x, inner.end.x - 1), rng.randi_range(inner.position.y + 1, inner.end.y - 1))
-		if rng.randf() < 0.75: c.x = [inner.position.x, inner.end.x - 1][rng.randi() % 2]
-		else: c.y = inner.end.y - 1
+		var c := Vector2i(rng.randi_range(r.rect.position.x, r.rect.end.x - 1), rng.randi_range(r.rect.position.y + 1, r.rect.end.y - 1))
+		if rng.randf() < 0.7: c.x = [r.rect.position.x, r.rect.end.x - 1][rng.randi() % 2]
+		else: c.y = r.rect.end.y - 1
 		var near_gate := false
 		for g: Array in r.gates:
-			for q: Vector2i in g:
-				near_gate = near_gate or (q - c).length_squared() < 12
-		if near_gate or dungeon.solid(c) or c.distance_to(r.center()) < 4:
-			continue
-		var b := Props.Crate.new()
-		b.setup(self, c)
-		world.add_child(b)
-		props.append(b)
+			for q: Vector2i in g: near_gate = near_gate or (q - c).length_squared() < 14
+		if not near_gate and not dungeon.gen.stairs.has(c) and dungeon.gen.val(c + Vector2i.UP) != DungeonGen.LEDGE:
+			_crate(c)
 
 
-func _spikes(r: DungeonGen.Room) -> void:
-	var c := dungeon.cell(dungeon.random_spot(r, rng, 3))
-	var phase0 := rng.randf() * 2.0
-	for o: Vector2i in [Vector2i(0, 0), Vector2i(1, 0), Vector2i(0, 1), Vector2i(1, 1)]:
-		if not dungeon.solid(c + o):
-			var s := Props.Spikes.new()
-			s.setup(self, dungeon.pos_of(c + o), phase0)
-			world.add_child(s)
-
-
-func _shop(r: DungeonGen.Room) -> void:
-	var c := dungeon.pos_of(r.center())
+func _shop(c: Vector2) -> void:
 	var m := Props.Merchant.new()
-	m.position = c + Vector2(0, -34)
+	m.position = c + Vector2(0, -16)
 	world.add_child(m)
-	var w := Weapons.roll(0.15 * floor_num, rng, 1)
+	var w := Weapons.roll(0.15 * danger, rng, 1)
 	var rid := Relics.roll(rng)
-	var stock := [["weapon", w, 18 + 14 * w.rarity + 6 * floor_num], ["relic", {"id": rid}, 22 + 10 * int(Relics.LIST[rid].r)], ["potion", {"id": "red"}, 12],
-		["potion", {"id": ["yellow", "blue", "green"][rng.randi() % 3]}, 14]]
-	for i in 4:
-		var p := _pickup(stock[i][0], stock[i][1], c + Vector2(-54 + i * 36, 8))
+	var stock := [["weapon", w, 18 + 14 * w.rarity + 6 * danger], ["relic", {"id": rid}, 22 + 10 * int(Relics.LIST[rid].r)], ["potion", {"id": ["red", "yellow", "blue", "green"][rng.randi() % 4]}, 12]]
+	for i in 3:
+		var p := _pickup(stock[i][0], stock[i][1], c + Vector2(-30 + i * 30, 14))
 		p.price = stock[i][2]
 		world.add_child(p)
 
@@ -317,13 +359,28 @@ func nearest_player(p: Vector2) -> Player:
 	return best
 
 
+## Monsters chase whoever is closest, but a tank (or a loudmouth) looks a lot closer than they are.
+func pick_target(e: Enemy) -> Player:
+	var best: Player = null
+	var bd := 1e9
+	for q: Player in living():
+		var dd := q.position.distance_to(e.position)
+		if q.passive("tank"): dd *= 0.55
+		if q.perk("loud") > 0: dd *= 0.6
+		if q.spin_t > 0.0 and q.passive("tank"): dd *= 0.2
+		if dd < bd:
+			bd = dd
+			best = q
+	return best
+
+
 ## Only a few monsters may swing at once, so crowds feel dangerous but fair.
 func may_attack(e: Enemy) -> bool:
 	var busy := 0
 	for o in enemies:
 		if o != e and o.state in ["wind", "act"]:
 			busy += 1
-	return busy < 2 + living().size()
+	return busy < maxi(2, roundi((2 + living().size()) * Pace.v("crowd")))
 
 
 func interactable(p: Player) -> Node2D:
@@ -336,11 +393,13 @@ func interactable(p: Player) -> Node2D:
 				best = q
 		if best: # a friend on the floor always beats loot lying on top of them
 			return best
-	for c: Props.Chest in chests:
+	for c: Node2D in usables:
 		var dd := c.position.distance_to(p.position)
-		if not c.opened and dd < bd:
+		if dd < bd and c.can_use(p):
 			bd = dd
 			best = c
+	if exit and exit.holds(p): # in the circle the button always means the circle; loot gets pushed out of it
+		return exit
 	for k in pickups:
 		var dd := k.position.distance_to(p.position)
 		if k.wants_button() and k.age > 0.3 and dd < bd:
@@ -360,9 +419,9 @@ func _physics_process(d: float) -> void:
 		if reg >= 0 and reg < 100:
 			var r := dungeon.gen.rooms[reg]
 			r.visited = true
-			if active == null and not r.cleared and r.type in ["combat", "elite", "boss"] and phase == Phase.EXPLORE:
+			if active == null and not r.cleared and r.type in ["fight", "boss"] and phase == Phase.EXPLORE:
 				if Rect2(r.rect.grow(-1)).has_point(p.position / 16.0):
-					_start_fight(r, p)
+					start_fight(r, p)
 			_lost.erase(p)
 	if active: # nobody may end up on the wrong side of a closed gate
 		var arena := Rect2(active.rect).grow(0.6)
@@ -407,7 +466,7 @@ func _camera(d: float) -> void:
 	if l.size() == 1:
 		c += (l[0] as Player).aim * 14.0
 	var z := minf(VIEW.x / (box.size.x + 190.0), VIEW.y / (box.size.y + 140.0))
-	z = clampf(z, MIN_ZOOM, 1.2 if boss else 1.5)
+	z = clampf(z, MIN_ZOOM, 1.25 if boss else 1.5)
 	cam.position = cam.position.lerp(c, 1.0 - exp(-d * 7.0))
 	cam.zoom = cam.zoom.lerp(Vector2(z, z), 1.0 - exp(-d * 3.0))
 	if Juice.zoom_punch > 0.001:
@@ -444,7 +503,7 @@ func _teleport(p: Player, to: Vector2) -> void:
 
 # --- room fights ------------------------------------------------------------------------------
 
-func _start_fight(r: DungeonGen.Room, by: Player) -> void:
+func start_fight(r: DungeonGen.Room, by: Player) -> void:
 	active = r
 	room_calm = false
 	var inside := Rect2(r.rect)
@@ -464,43 +523,72 @@ func _start_fight(r: DungeonGen.Room, by: Player) -> void:
 	for g: Props.Gate in gates[r.id]:
 		g.set_closed(true)
 	Sfx.play("gate", 0.9)
-	Juice.shake(0.25)
+	Juice.shake(0.2)
 	Sfx.music(1.0)
 	for p in players:
+		p.unlock()
 		p.shielded = p.relic("shield") > 0
 	if r.type == "boss":
 		boss = Boss.new()
-		boss.position = dungeon.pos_of(r.center()) + Vector2(0, -24)
+		boss.position = dungeon.pos_of(r.center()) + Vector2(0, -8)
 		boss.setup(self, theme.boss)
 		boss.room = r.id
 		world.add_child(boss)
 		enemies.append(boss)
 		Sfx.play("roar")
-		Juice.shake(0.8)
+		Sfx.track("boss")
+		Juice.shake(0.6)
 		Juice.shockwave(boss.center(), 1.2)
 		fx.ring(boss.center(), Art.RED, 120, 9, 0.7)
-		hud.banner(boss.e.n, ["", "GUARDS THE STAIRS", "WANTS YOUR GOLD BACK", "NOBODY LEAVES THE VAULT"][floor_num], Art.RED, 2.0)
+		hud.banner(boss.e.n, boss.e.t, Art.RED, 2.2)
 		return
-	var budget := (6.5 + 2.0 * r.depth + 3.5 * (floor_num - 1)) * (0.65 + 0.35 * team_size())
-	waves = []
-	if r.type == "elite":
-		hud.banner("CHAMPION", "", Art.GOLD, 1.2)
-		var pool: Array = theme.pool.filter(func(x: String) -> bool: return Bestiary.E[x].cost >= 2)
-		waves.append([[pool[rng.randi() % pool.size()], true]])
-		if team_size() > 2: waves[0].append([pool[rng.randi() % pool.size()], true])
-		budget *= 0.55
-	var n := 2 if budget < 14 else 3
-	for i in n:
-		var left := budget / n
-		var wave := []
-		while left > 0.5 and wave.size() < 14:
-			var id: String = theme.pool[rng.randi() % theme.pool.size()]
-			if Bestiary.E[id].cost > left + 1.0:
-				id = theme.pool[0]
-			left -= Bestiary.E[id].cost
-			wave.append([id, rng.randf() < 0.03 * floor_num])
-		waves.append(wave)
+	waves = _plan_waves(r)
+	if r.type == "challenge":
+		hud.banner("CHALLENGE", "3 WAVES AND A CHAMPION", Color("d17bff"), 1.6)
 	_next_wave()
+
+
+## Fights teach, then test. The first room of a level introduces its monsters a type at a time;
+## later rooms mix fighters in front, shooters behind and something that makes you change your plan.
+func _plan_waves(r: DungeonGen.Room) -> Array:
+	var team := 0.65 + 0.35 * team_size()
+	var tier := r.tier + (1 if r.type == "challenge" else 0)
+	var budget := (5.0 + 2.5 * tier + 1.6 * danger) * team
+	var front: Array = theme.front
+	var back: Array = theme.back
+	var twist: Array = theme.twist
+	var out := []
+	match tier:
+		1:
+			out.append(_wave(budget * 0.45, [front[0]]))
+			out.append(_wave(budget * 0.6, [front[-1], back[0]]))
+		2:
+			out.append(_wave(budget * 0.5, front + back))
+			out.append(_wave(budget * 0.6, front + twist))
+		_:
+			out.append(_wave(budget * 0.4, front + back))
+			out.append(_wave(budget * 0.45, front + back + twist))
+			var last := _wave(budget * 0.3, front)
+			var champ: Array = front + twist
+			for i in (1 if team_size() < 3 else 2): last.append([champ[rng.randi() % champ.size()], true])
+			out.append(last)
+	return out
+
+
+## Fill a budget from the list, making sure every kind shows up at least once if it can.
+func _wave(budget: float, ids: Array) -> Array:
+	var out := []
+	var left := budget
+	for id: String in ids:
+		if Bestiary.E[id].cost <= left + 0.5 and not out.any(func(x: Array) -> bool: return x[0] == id):
+			out.append([id, false])
+			left -= Bestiary.E[id].cost
+	while left > 0.5 and out.size() < 14:
+		var id: String = ids[rng.randi() % ids.size()]
+		if Bestiary.E[id].cost > left + 1.0: id = theme.front[0]
+		left -= Bestiary.E[id].cost
+		out.append([id, danger > 1 and rng.randf() < 0.025 * danger])
+	return out
 
 
 func _next_wave() -> void:
@@ -556,9 +644,9 @@ func _room_clear() -> void:
 	Sfx.music(0.0)
 	hud.banner("CLEAR", "", Art.CREAM, 0.9)
 	var c := dungeon.pos_of(dungeon.nearest_free(r.center() + Vector2i(0, 2)))
-	if r.type == "elite" or rng.randf() < 0.5:
+	if r.type == "challenge" or rng.randf() < 0.55:
 		var ch := Props.Chest.new()
-		ch.setup(self, c, "gold" if r.type == "elite" else ("mimic" if rng.randf() < 0.18 else "wood"))
+		ch.setup(self, c, "gold" if r.type == "challenge" else ("mimic" if rng.randf() < 0.18 else "wood"))
 		world.add_child(ch)
 		fx.ring(c, Art.GOLD, 34)
 		fx.dust(c, 8)
@@ -566,6 +654,28 @@ func _room_clear() -> void:
 		drop_coins(c, rng.randi_range(4, 8))
 	if rng.randf() < 0.5:
 		drop(c, "heart", {})
+	_after_fight()
+
+
+## Field Kits and Shared Prayers patch the crew up when the dust settles.
+func _after_fight() -> void:
+	var n: int = Session.crew.get("mercy", 0)
+	for p: Player in living(): n += p.perk("kit")
+	if n > 0:
+		for p: Player in living(): p.heal(n)
+
+
+# --- experience -----------------------------------------------------------------------
+
+func give_xp(n: int, at: Vector2) -> void:
+	for s: Session.Slot in Session.add_xp(n):
+		for p in players:
+			if p.slot == s:
+				fx.ring(p.center(), Art.GOLD, 60, 7, 0.6)
+				fx.sparks(p.center(), Art.GOLD, 30, 150)
+				fx.text(p.position + Vector2(0, -36), "LEVEL %d!" % Session.live_level(s), Art.GOLD, 16, 1.6)
+				if s.alive: p.heal(2)
+		Sfx.play("relic", 0.8, 1.1)
 
 
 # --- damage: every hit in the game goes through here --------------------------------------------------
@@ -575,16 +685,20 @@ func hurt(a: Actor, info: Dictionary) -> bool:
 		return false
 	var src: Actor = info.get("src")
 	if a is Player:
+		var v := a as Player
 		var hearts: int = info.get("hearts", 1)
 		if src is Player: # blades that delete monsters are toned down against people
-			hearts = clampi(roundi(float(info.dmg) * (src as Player).damage_mult() / 14.0), 1, 4)
-		var ok := (a as Player).take_hit(info, hearts)
+			var k := src as Player
+			hearts = clampi(roundi(float(info.dmg) * k.damage_mult() * (1.0 + 0.2 * k.perk("backstab")) / 14.0), 1, 4)
+		var ok := v.take_hit(info, hearts)
 		if ok:
-			if info.get("elem", "") == "ice": a.chill = 1.4
-			if src is Enemy and (a as Player).relic("thorns") > 0 and not (src as Enemy).dead:
-				hurt(src, {"dmg": 14.0 * (a as Player).relic("thorns"), "dir": -Vector2(info.dir), "kb": 120.0, "src": null})
+			if info.get("elem", "") == "ice": v.chill = 1.4
 			if src is Player:
 				src.hold = 0.05
+				v.last_by = src as Player
+			var bite := v.relic("thorns") + v.perk("payback")
+			if src is Enemy and bite > 0 and not (src as Enemy).dead:
+				hurt(src, {"dmg": 14.0 * bite, "dir": -Vector2(info.dir), "kb": 160.0, "stun": 0.3 * v.perk("payback"), "src": null})
 		return ok
 	var e := a as Enemy
 	if e.dead:
@@ -592,10 +706,23 @@ func hurt(a: Actor, info: Dictionary) -> bool:
 	var dmg: float = info.dmg
 	var crit := false
 	var dir: Vector2 = info.get("dir", Vector2.ZERO)
+	var elem: String = info.get("elem", "")
 	var by := src as Player
+	var heavy: bool = info.get("heavy", false)
+	if e.guarding(dir) and not info.get("quiet", false):
+		if heavy or float(info.get("stun", 0.0)) > 0.0: # a big swing smashes the shield down
+			e.stagger = 0.9
+			fx.text(e.position + Vector2(0, -26), "GUARD BROKEN", Color("9fd8ff"))
+			Sfx.play("glass", 0.5, 0.7)
+		else:
+			dmg *= 0.2
+			fx.sparks(e.center(), Color("bfe6ff"), 8, 120, -dir)
+			Sfx.play("clang", 0.6)
 	if by:
+		e.last_by = by
 		dmg *= by.damage_mult()
-		crit = randf() < float(info.get("crit", 0.0)) + 0.1 * by.relic("clover")
+		dmg *= _role_bonus(e, by, info)
+		crit = randf() < float(info.get("crit", 0.0)) + 0.1 * by.relic("clover") + 0.04 * by.perk("keen")
 		if crit: dmg *= 2.0
 		by.hit_count += 1
 		by.slot.damage += dmg
@@ -603,22 +730,31 @@ func hurt(a: Actor, info: Dictionary) -> bool:
 			_storm(e, by)
 		if randf() < float(info.get("leech", 0.0)):
 			by.heal(1)
-	dmg *= randf_range(0.9, 1.1)
+		if by.passive("mercy") and not info.get("quiet", false): _mercy(by)
+		if elem == "":
+			if by.relic("ring_fire") > 0: elem = "fire"
+			elif by.relic("ring_ice") > 0: elem = "ice"
+		if by.passive("chill") and elem != "ice" and randf() < 0.22:
+			if e.chill > 0.0 and not e is Boss: e.frozen = 0.9
+			else: e.chill = 2.4
+	dmg = _combo(e, by, dmg, elem, heavy or info.get("melee", false) and dmg > 24.0)
+	dmg *= randf_range(0.92, 1.08)
 	e.hp -= dmg
-	var elem: String = info.get("elem", "")
-	if by and elem == "":
-		if by.relic("ring_fire") > 0: elem = "fire"
-		elif by.relic("ring_ice") > 0: elem = "ice"
 	if elem != "":
 		e.apply_elem(elem, src)
+	heavy = heavy or crit
 	var at: Vector2 = info.get("at", e.center())
-	var heavy: bool = info.get("heavy", false) or crit
 	fx.text(e.position + Vector2(0, -e.spr.texture.get_height() - 2), str(roundi(dmg)), Color("ffd24a") if crit else Art.CREAM, 16 if crit else 8)
-	fx.star(at, Color.WHITE, 22.0 if heavy else 15.0)
-	fx.sparks(at, Color("fff0c8"), 9 if heavy else 5, 150, dir)
-	fx.blood(e.position, dir, Color(e.e.blood), 9 if heavy else 5, 110)
+	if not info.get("quiet", false):
+		fx.star(at, Color.WHITE, 22.0 if heavy else 15.0)
+		fx.sparks(at, Color("fff0c8"), 9 if heavy else 5, 150, dir)
+		fx.blood(e.position, dir, Color(e.e.blood), 9 if heavy else 5, 110)
 	if e.hp <= 0.0:
 		_kill(e, by, dir, float(info.get("kb", 150.0)) * (1.3 if crit else 1.0))
+		return true
+	if info.get("quiet", false):
+		e.flash = 0.4
+		e.hpbar = 1.0
 		return true
 	e.on_hurt(dir, float(info.get("kb", 0.0)), float(info.get("stun", 0.0)))
 	Sfx.play("heavy" if heavy else "hit", 0.7)
@@ -626,10 +762,65 @@ func hurt(a: Actor, info: Dictionary) -> bool:
 		var ps := 0.055 if heavy else 0.03
 		if not e is Boss: # a boss that froze on every hit could never act
 			e.hold = ps
+			if heavy and by.slot.device != "bot":
+				Juice.shake(0.18, dir * 0.5)
+				Juice.stop(0.03)
 		if not info.get("ranged", false): by.hold = ps * 0.8
-		Juice.shake(0.2 if heavy else 0.09, dir * 0.5)
-		if heavy: Juice.stop(0.035)
 	return true
+
+
+## What each role does better than anyone else.
+func _role_bonus(e: Enemy, by: Player, info: Dictionary) -> float:
+	var m := 1.0
+	var busy := e.target != by and is_instance_valid(e.target)
+	if by.passive("far") and e.position.distance_to(by.position) > 105.0: m += 0.35
+	if by.passive("ambush") and busy: m += 0.5 # rogues love it when the tank has their attention
+	if by.perk("execute") > 0 and e.hp < e.max_hp * 0.35: m += 0.2 * by.perk("execute")
+	if by.perk("backstab") > 0 and is_instance_valid(e.target) and e.target:
+		if Vector2(info.get("dir", Vector2.ZERO)).dot((e.target.position - e.position).normalized()) > 0.3: m += 0.2 * by.perk("backstab")
+	return m
+
+
+## Healers patch up whoever needs it most, just by fighting.
+func _mercy(by: Player) -> void:
+	by.mercy += 1
+	if by.mercy < 12:
+		return
+	var worst: Player = null
+	var low := 1.0
+	for p: Player in living():
+		var f := float(p.slot.hp) / p.slot.max_hp
+		if f < low and p.position.distance_to(by.position) < 170.0:
+			low = f
+			worst = p
+	if worst:
+		by.mercy = 0
+		worst.heal(1)
+		fx.bolt(by.center(), worst.center(), Color("ffe9a8"))
+		fx.text(worst.position + Vector2(0, -28), "+", Color("7ee08a"), 16)
+		Sfx.play("potion", 0.25, 1.5)
+
+
+## Combos: one hero sets it up, another cashes it in.
+##   frozen + a heavy blow = SHATTER.   fire + poison = TOXIC BLAST.
+func _combo(e: Enemy, by: Player, dmg: float, elem: String, hard: bool) -> float:
+	if e.frozen > 0.0 and hard:
+		e.frozen = 0.0
+		fx.text(e.position + Vector2(0, -34), "SHATTER!", Color("bfeeff"), 16, 1.0)
+		fx.sparks(e.center(), Color("bfeeff"), 30, 200)
+		fx.ring(e.center(), Color("bfeeff"), 44, 6)
+		Sfx.play("glass", 0.9)
+		for o: Enemy in enemies.duplicate():
+			if o != e and not o.dead and o.position.distance_to(e.position) < 44.0:
+				o.chill = 2.0
+				hurt.call_deferred(o, {"dmg": 16.0, "dir": (o.position - e.position).normalized(), "kb": 120.0, "src": by, "crit": 0.0, "ranged": true})
+		return dmg * 1.6 + 18.0
+	if (elem == "poison" and e.burn > 0.0) or (elem == "fire" and e.poison > 0.0):
+		e.burn = 0.0
+		e.poison = 0.0
+		fx.text(e.position + Vector2(0, -34), "TOXIC BLAST!", Color("c5ff5a"), 16, 1.0)
+		explode.call_deferred(e.position, 40.0, 28.0, 1, by, false, Color("b6f04a"))
+	return dmg
 
 
 func dot(a: Actor, amount: float) -> void:
@@ -651,40 +842,128 @@ func _kill(e: Enemy, by: Player, dir: Vector2, power: float) -> void:
 	enemies.erase(e)
 	var last := active != null and active.type != "boss" and enemies.is_empty() and waves.is_empty() and pending == 0
 	if not e is Boss:
-		Juice.stop(0.055 if not e.elite else 0.1, last or e.elite)
-		Juice.shake(0.28 if not e.elite else 0.6, dir * 0.8)
-		Juice.zoom_punch = maxf(Juice.zoom_punch, 0.02)
+		Juice.stop(0.045 if not e.elite else 0.1, last or e.elite)
+		Juice.shake(0.22 if not e.elite else 0.5, dir * 0.6)
 		if last or e.elite:
 			Juice.slowmo(0.45, 0.25)
-			Juice.zoom_punch = 0.08
+			Juice.zoom_punch = 0.05
 			Juice.shockwave(e.center(), 0.7)
 			Sfx.play("explosion", 0.35, 1.4)
 	else:
 		Juice.stop(0.18, true)
-		Juice.shake(0.7, dir)
+		Juice.shake(0.6, dir)
 		for p in projectiles():
 			if p.hostile: p.queue_free()
+	give_xp(ceili(int(e.e.cost) * (4.0 if not e.elite else 9.0) / (0.65 + 0.35 * team_size())) if not e is Boss else int(e.e.cost) * 4, e.position)
 	if by:
 		by.slot.kills += 1
-		Juice.rumble(by.slot.pad(), 0.3, 0.3, 0.1)
+		Juice.rumble(by.slot.pad(), 0.25, 0.25, 0.1)
+		if by.passive("fury"):
+			by.fury = mini(by.fury + 1, 5)
+			by.fury_t = 5.0
+		if by.perk("blood") > 0: by.blood_t = 4.0
 		if by.relic("fang") > 0 and randf() < 0.1 * by.relic("fang"): by.heal(1)
 		if by.relic("bombs") > 0 and randf() < 0.25:
 			call_deferred("explode", e.position, 34.0, 26.0, 1, by, false, Color("ffb04a"))
 		_kill_streak = _kill_streak + 1 if _kill_t > 0.0 else 1
 		_kill_t = 0.8
-		if _kill_streak >= 2:
+		if _kill_streak >= 2 and not e.fell:
 			fx.streak(e.position + Vector2(0, -34), ["DOUBLE!", "TRIPLE!", "RAMPAGE!", "CARNAGE!"][mini(_kill_streak - 2, 3)] if _kill_streak < 6 else "%d KILLS!" % _kill_streak)
 	var g: int = roundi(e.e.gold * (3.0 if e.elite else 1.0) * (0.8 + 0.2 * team_size()))
 	if by and by.weapon().greed > 0 and not e is Boss: g += by.weapon().greed
+	var at := e.safe_pos if e.fell else e.position
 	if not e is Boss:
-		drop_coins(e.position, g, dir)
-		if randf() < 0.035: drop(e.position, "heart", {})
-		if e.elite: drop(e.position, "weapon", Weapons.roll(0.1 * floor_num, rng, 1))
-	if e.e.has("split"):
+		drop_coins(at, g, dir)
+		if randf() < 0.035: drop(at, "heart", {})
+		if e.elite: drop(at, "weapon", Weapons.roll(0.1 * danger, rng, 1))
+	if e.e.get("spore", false) and not e.fell:
+		zone("poison", e.position, 26.0 if not e.elite else 38.0, 2.6, null, 5.0, true)
+	if e.e.has("split") and not e.fell:
 		for i in 3:
 			var s := spawn_enemy(e.e.split, dungeon.pos_of(dungeon.nearest_free(dungeon.cell(e.position + Vector2.from_angle(i * TAU / 3) * 9.0))))
 			s.knock = Vector2.from_angle(i * TAU / 3) * 170.0
 			s.room = e.room
+
+
+# --- pits, patches and pockets -----------------------------------------------------------------
+
+## Over the edge. Monsters are gone for good; heroes climb out bruised and embarrassed.
+func fall(a: Actor) -> void:
+	if a is Boss:
+		a.position = a.safe_pos
+		return
+	Sfx.play("swing", 0.7, 0.45)
+	fx.dust(a.position, 8)
+	if a is Player:
+		var p := a as Player
+		var pushed := p.last_by if is_instance_valid(p.last_by) and pvp else null
+		fx.text(p.position + Vector2(0, -20), "WHOOPS!" if pushed == null else "SHOVED!", Art.CREAM, 16, 1.0)
+		p.position = p.safe_pos
+		p.vel = Vector2.ZERO
+		p.knock = Vector2.ZERO
+		p.dash_t = 0.0
+		p.dash_hits = false
+		p.reset_physics_interpolation()
+		p.invuln = 0.0
+		p.take_hit({"dir": Vector2.ZERO, "kb": 0.0, "src": pushed}, 1 if pushed == null else 2)
+		p.invuln = 1.2
+		p.last_by = null
+		return
+	var e := a as Enemy
+	if e.dead:
+		return
+	e.fell = true
+	fx.text(e.position + Vector2(0, -16), "DOWN YOU GO", Art.GOLD, 8, 0.9)
+	_kill(e, e.last_by if is_instance_valid(e.last_by) else null, Vector2.ZERO, 0.0)
+
+
+func zone(kind: String, p: Vector2, r: float, secs: float, src: Actor, dmg: float, hostile := false) -> void:
+	var z := Props.Zone.new()
+	z.game = self
+	z.kind = kind
+	z.position = p
+	z.radius = r
+	z.life = secs
+	z.src = src
+	z.dmg = dmg
+	z.hostile = hostile
+	world.add_child.call_deferred(z)
+
+
+## A warned explosion that only cares about heroes. Bosses use it for falling rocks and roots.
+func delayed_blast(p: Vector2, r: float, secs: float, hearts: int, src: Enemy, col: Color) -> void:
+	if dungeon.opaque_at(p):
+		return
+	fx.warn(p, r, secs, col)
+	var this_world := world
+	var tw := world.create_tween()
+	tw.tween_interval(secs)
+	tw.tween_callback(func() -> void:
+		if this_world != world or phase != Phase.EXPLORE: return
+		fx.ring(p, col.lightened(0.4), r * 1.2, 5, 0.3)
+		fx.dust(p, 8)
+		fx.sparks(p, col, 12, 130)
+		for i in 4: fx.stain(p + Vector2.from_angle(randf() * TAU) * randf() * r * 0.5, randf_range(2, 4), Color(theme.stone[1]))
+		Sfx.play("boom", 0.4, 1.5)
+		for q: Player in living():
+			if q.position.distance_to(p) < r + 3.0:
+				hurt(q, {"dmg": 10.0, "hearts": hearts, "dir": (q.position - p).normalized(), "kb": 190.0, "src": src if is_instance_valid(src) else null})
+		smash_props(p, r, Vector2.UP))
+
+
+## Lift some gold. A thief hero keeps it; a monster knocks it onto the floor.
+func pickpocket(a: Actor, amount: int, from: Vector2, thief: Player = null) -> void:
+	if a is Player:
+		var s := (a as Player).slot
+		var n := mini(s.gold, amount if thief == null else maxi(8, s.gold / 5))
+		if n <= 0: return
+		s.gold -= n
+		if thief: thief.slot.gold += n
+		else: drop_coins(a.position, n, (from - a.position).normalized())
+		fx.text(a.position + Vector2(0, -30), "-%d" % n, Art.GOLD, 16, 1.0)
+		Sfx.play("coins", 0.7)
+	elif thief:
+		drop_coins(a.position, 2, (from - a.position).normalized())
 
 
 func _storm(from: Enemy, by: Player) -> void:
@@ -734,12 +1013,29 @@ func lob_bomb(by: Enemy, to: Vector2) -> void:
 	p.position = by.center()
 	p.bomb_from = by.position
 	p.bomb_to = to
-	p.life = 0.95
+	p.life = 0.95 / Pace.v("shot")
 	p.boom = 32.0
 	p.hearts = by.e.dmg
 	world.add_child(p)
-	fx.warn(to, 32.0, 0.95)
+	fx.warn(to, 32.0, p.life)
 	Sfx.play("swing", 0.5, 0.7)
+
+
+## A hero's bomb: same arc as the goblins', kinder target list.
+func lob(by: Player, to: Vector2, dmg: float, r: float) -> void:
+	var p := Projectile.new()
+	p.game = self
+	p.net_id = Net.new_id()
+	p.look = "bomb"
+	p.src = by
+	p.position = by.center()
+	p.bomb_from = by.position
+	p.bomb_to = to
+	p.life = 0.75
+	p.boom = r
+	p.dmg = dmg
+	world.add_child(p)
+	fx.warn(to, r, 0.75, by.slot.color())
 
 
 func smash_props(p: Vector2, r: float, dir: Vector2) -> bool:
@@ -806,7 +1102,7 @@ func collect(k: Pickup, p: Player) -> void:
 	match k.kind:
 		"coin":
 			var v := k.value
-			if p.relic("magnet") > 0 and randf() < 0.25 * p.relic("magnet"): v *= 2
+			if randf() < 0.25 * p.relic("magnet") + 0.1 * p.perk("magpie"): v *= 2
 			s.gold += v
 			s.looted += v
 			Sfx.play("coin", 0.3, 1.0 + minf(k.value * 0.05, 0.3), 0.12)
@@ -833,14 +1129,9 @@ func collect(k: Pickup, p: Player) -> void:
 			fx.ring(p.center(), Weapons.RCOL[k.rarity], 30)
 		"relic":
 			var id: String = k.data.id
-			s.relics[id] = s.relics.get(id, 0) + 1
-			if id == "heart":
-				s.max_hp += 2
-				p.heal(2)
-			elif id == "dagger":
-				s.max_hp = maxi(s.max_hp - 2, 2)
-				s.hp = mini(s.hp, s.max_hp)
-			elif id == "shield": p.shielded = true
+			Deals.give_relic(s, id)
+			p.hp = s.hp
+			if id == "shield": p.shielded = true
 			Sfx.play("relic", 0.6)
 			fx.ring(p.center(), Weapons.RCOL[k.rarity], 38)
 			fx.sparks(p.center(), Weapons.RCOL[k.rarity], 20, 110)
@@ -856,13 +1147,13 @@ func player_down(p: Player, info: Dictionary) -> void:
 	var killer := info.get("src") as Player
 	p.go_down(dir)
 	# The big one: impact frame, long freeze, slow motion, then everything falls apart.
-	Juice.stop(0.16, true)
-	Juice.slowmo(0.9, 0.22)
-	Juice.impact_frame(0.11)
-	Juice.shake(0.95, dir)
-	Juice.zoom_punch = 0.13
+	Juice.stop(0.14, true)
+	Juice.slowmo(0.8, 0.25)
+	Juice.impact_frame(0.09)
+	Juice.shake(0.8, dir)
+	Juice.zoom_punch = 0.08
 	Juice.shockwave(p.center(), 1.3)
-	Juice.split = 2.0
+	Juice.split = 1.2
 	Juice.rumble(p.slot.pad(), 1.0, 1.0, 0.5)
 	fx.ring(p.center(), p.slot.color(), 80, 9, 0.5)
 	fx.sparks(p.center(), p.slot.color(), 40, 220)
@@ -873,9 +1164,17 @@ func player_down(p: Player, info: Dictionary) -> void:
 	drop_coins(p.position, spill)
 	if killer:
 		killer.slot.betrayals += 1
-		hud.banner("BETRAYAL", "%s CUT DOWN %s" % [killer.slot.label(), p.slot.label()], killer.slot.color(), 1.8)
+		hud.banner("CUT DOWN", "%s TOOK OUT %s" % [killer.slot.name, p.slot.name], killer.slot.color(), 1.8)
 	else:
-		hud.banner("%s IS DOWN" % p.slot.label(), "HOLD INTERACT TO REVIVE" if living().size() > 0 and phase == Phase.EXPLORE else "", p.slot.color(), 1.5)
+		hud.banner("%s IS DOWN" % p.slot.name, "HOLD INTERACT TO REVIVE" if living().size() > 0 and phase == Phase.EXPLORE else "", p.slot.color(), 1.5)
+	if phase == Phase.EXPLORE and not angel_used and living().any(func(q: Player) -> bool: return q.perk("angel") > 0):
+		angel_used = true
+		var tw := p.create_tween()
+		tw.tween_interval(1.4)
+		tw.tween_callback(func() -> void:
+			if phase == Phase.EXPLORE and not p.slot.alive:
+				p.get_up(0.6)
+				fx.text(p.position + Vector2(0, -36), "GUARDIAN ANGEL", Color("7ee08a"), 16, 1.4))
 	if living().is_empty():
 		_wipe("wipe")
 
@@ -903,29 +1202,32 @@ func boss_dead(b: Boss) -> void:
 	drop(b.position, "heart", {})
 	drop(b.position, "heart", {})
 	Sfx.music(0.0)
-	if floor_num < Session.FLOORS:
+	give_xp(30 + 20 * danger, b.position)
+	if not Session.is_last_floor():
+		Sfx.track(theme.music, true)
 		for g: Props.Gate in gates[r.id]:
 			g.set_closed(false)
-		for i in (team_size() if Session.length == 1 else 1): # short heists have fewer chests, so guardians pay better
-			drop(b.position, "weapon", Weapons.roll(0.15 * floor_num, rng, 2))
-			drop(b.position, "relic", {"id": Relics.roll(rng)})
-		hud.banner("GUARDIAN SLAIN", "GRAB YOUR LOOT. THE STAIRS ARE OPENING.", Art.GOLD, 2.6)
+		for i in team_size(): # something for everyone, and something to trade
+			drop(b.position, "weapon", Weapons.roll(0.12 * danger, rng, 1 if danger < 3 else 2))
+		hud.banner("GUARDIAN SLAIN", "GRAB YOUR LOOT, THEN MEET AT THE STAIRS", Art.GOLD, 2.6)
 		var this_exit := exit
 		var tw := this_exit.create_tween()
-		tw.tween_interval(5.0)
+		tw.tween_interval(2.0)
 		tw.tween_callback(this_exit.activate)
 	else:
 		phase = Phase.FINALE
-		pvp = false
-		truce_t = 6.0
+		truce = players.size() > 1 and not Session.betrayal_anytime
+		pvp = Session.betrayal_anytime
+		truce_t = 3.0
 		finale_t = FINALE_TIME
+		Sfx.track("camp")
 		for p in players:
 			if not p.slot.alive:
 				p.get_up(1.0)
 			p.heal(99)
 			p.special_cd = 0.0
-		if players.size() > 1:
-			hud.banner("THE VAULT IS YOURS", "GRAB THE GOLD. THE TRUCE ENDS SOON.", Art.GOLD, 3.0)
+		if truce:
+			hud.banner("THE VAULT IS YOURS", "MEET AT THE DOOR. SPLIT IT... OR DON'T.", Art.GOLD, 3.2)
 		else:
 			hud.banner("THE VAULT IS YOURS", "GRAB THE GOLD AND GET OUT", Art.GOLD, 3.0)
 
@@ -937,31 +1239,51 @@ func pot() -> int:
 	return n
 
 
+func can_betray(p: Player) -> bool:
+	return truce and phase == Phase.FINALE and exit.holds(p) and living().size() > 1
+
+
+## Somebody pressed the button. From here on it's everyone for themselves.
+func break_truce(p: Player) -> void:
+	if not truce:
+		return
+	truce = false
+	pvp = true
+	traitor = p
+	p.locked = false
+	p.invuln = 0.6
+	Sfx.track("boss")
+	Sfx.music(1.0)
+	Sfx.play("bell", 1.0, 0.6)
+	Sfx.play("boom", 0.7)
+	Juice.stop(0.12, true)
+	Juice.slowmo(0.7, 0.3)
+	Juice.impact_frame(0.09)
+	Juice.shake(0.6)
+	Juice.shockwave(p.center(), 1.4)
+	fx.ring(p.center(), p.slot.color(), 90, 9, 0.6)
+	hud.banner("BETRAYAL", "%s BROKE THE TRUCE" % p.slot.name, Art.RED, 2.4)
+	for q: Player in living(): # everyone who trusted them takes a moment to let go of the door
+		if q != p and q.locked:
+			var tw := q.create_tween()
+			tw.tween_interval(0.45)
+			tw.tween_callback(q.unlock)
+
+
 func _finale(d: float) -> void:
 	if truce_t > 0.0:
-		var before := truce_t
 		truce_t -= d
-		if truce_t < 3.0 and int(before) != int(truce_t):
-			Sfx.play("tick", 1.0, 0.8, 0.0)
 		if truce_t <= 0.0:
-			pvp = true
 			exit.activate()
-			Sfx.play("bell", 1.0, 0.6)
-			Sfx.music(1.0)
-			Juice.shake(0.6)
-			Juice.impact_frame(0.08)
-			Juice.shockwave(exit.position, 1.2)
-			if living().size() > 1:
-				hud.banner("SPLIT OR STEAL", "THE TRUCE IS OVER", Art.RED, 2.6)
 		return
 	finale_t -= d
 	var stress := clampf(1.0 - finale_t / FINALE_TIME, 0.0, 1.0)
-	if randf() < d * (0.5 + stress * 5.0):
+	if randf() < d * (0.3 + stress * 5.0):
 		var q := cam.position + Vector2(randf_range(-250, 250), randf_range(-130, 130))
 		if not dungeon.solid_at(q): fx.dust(q, 3)
-	Juice.trauma = maxf(Juice.trauma, stress * 0.32)
-	if fmod(finale_t, 9.0) < d:
-		Sfx.play("rumble", 0.5 + stress * 0.5)
+	if finale_t < 20.0: Juice.trauma = maxf(Juice.trauma, 0.35 * (1.0 - finale_t / 20.0))
+	if fmod(finale_t, 12.0) < d and finale_t < 60.0:
+		Sfx.play("rumble", 0.4 + stress * 0.5)
 	if finale_t <= 0.0:
 		for p: Player in living():
 			p.go_down(Vector2.ZERO)
@@ -979,32 +1301,34 @@ func exit_reached(final: bool) -> void:
 		Sfx.play("gate_open")
 		hud.fade(true)
 		await get_tree().create_timer(0.7).timeout
+		var pick := DealPicker.new() # fair, generous or selfish
+		pick.game = self
+		hud.add_child(pick)
+		await pick.done
+		pick.queue_free()
 		input_locked = false
 		_changing = false
 		load_floor(floor_num + 1)
 		return
 	phase = Phase.OVER
+	give_xp(100, exit.position)
 	var won := living()
 	for p: Player in won:
 		p.gone = true
 		create_tween().tween_property(p, "position", exit_door_pos + Vector2(0, -2), 0.7)
 		create_tween().tween_property(p, "modulate:a", 0.0, 0.8)
 	Sfx.play("revive", 0.8)
+	Sfx.track("camp")
 	Juice.slowmo(0.6, 0.4)
 	_finish("escaped", won.map(func(p: Player) -> int: return p.slot.index), 1.7)
 
 
 func _finish(outcome: String, winners: Array, delay: float) -> void:
-	var total := 0
-	for i: int in winners:
-		total += Session.slots[i].gold
-	Session.result = {"outcome": outcome, "winners": winners, "pot": total, "share": total / maxi(winners.size(), 1), "floor": floor_num}
-	for i: int in winners:
-		Session.slots[i].banked += Session.result.share
-		Session.slots[i].wins += 1
+	Session.settle(outcome, winners, floor_num)
+	Session.result["traitor"] = traitor.slot.index if is_instance_valid(traitor) and traitor else -1
 	await get_tree().create_timer(delay, true, false, true).timeout
 	hud.fade(true)
 	await get_tree().create_timer(0.7, true, false, true).timeout
 	Juice.reset()
-	Sfx.music(0.0)
+	Sfx.track("camp")
 	get_tree().change_scene_to_file("res://scenes/results.tscn")

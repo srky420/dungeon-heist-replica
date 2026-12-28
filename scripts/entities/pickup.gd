@@ -70,7 +70,8 @@ func _physics_process(d: float) -> void:
 		for p: Player in game.living():
 			if kind == "heart" and p.slot.hp >= p.slot.max_hp:
 				continue
-			var reach := (110.0 if p.slot.relics.has("magnet") else 46.0) if game.room_calm else 34.0
+			var reach: float = (110.0 if p.slot.relics.has("magnet") else 46.0) if game.room_calm else 34.0
+			if kind == "coin": reach += 14.0 * p.perk("magpie")
 			var dd := p.position.distance_to(position)
 			if dd < reach and dd < bd:
 				bd = dd

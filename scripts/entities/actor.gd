@@ -31,6 +31,8 @@ var anim_t := randf() * 4.0
 var frames_idle: Array = []
 var frames_run: Array = []
 var base_tint := Color(1, 1, 1, 0)
+var safe_pos := Vector2.ZERO ## last solid ground, for climbing out of pits
+var last_by: Player ## who hit this last, so pit kills count
 
 
 func setup_body(prefix: String) -> void:
@@ -80,14 +82,32 @@ func animate(d: float, moving: bool, rate := 1.0) -> void:
 
 ## Movement shared by everyone: own velocity plus knockback, sliding along walls.
 func step(d: float) -> Array:
-	var r: Array = game.dungeon.move(position, (vel + knock) * d, radius)
+	var fly := airborne() or knock.length() > 65.0 # dashes and hard shoves carry over pits
+	var r: Array = game.dungeon.move(position, (vel + knock) * d, radius, fly)
 	position = r[0]
+	if r[1] or r[2]: _round_corner(r, d)
+	if game.dungeon.pit_at(position):
+		if not fly:
+			game.fall(self)
+			return r
+	elif not fly and not game.dungeon.solid_at(position):
+		safe_pos = position
 	if knock.length() > 170.0 and (r[1] or r[2]):
 		game.fx.dust(position, 4)
 	if r[1]: knock.x *= -0.4
 	if r[2]: knock.y *= -0.4
 	knock = knock.move_toward(Vector2.ZERO, d * (260.0 + knock.length() * 5.0))
 	return r
+
+
+## Caught on the edge of a doorway? Slide toward the middle of the gap instead of sticking to it.
+func _round_corner(r: Array, d: float) -> void:
+	if knock.length() > 65.0: return
+	var mid := game.dungeon.pos_of(game.dungeon.cell(position))
+	if r[1] and absf(vel.x) > absf(vel.y) * 1.4 and not game.dungeon.solid_at(position + Vector2(signf(vel.x) * 12.0, 0)):
+		position = game.dungeon.move(position, Vector2(0, clampf(mid.y - position.y, -80.0 * d, 80.0 * d)), radius)[0]
+	elif r[2] and absf(vel.y) > absf(vel.x) * 1.4 and not game.dungeon.solid_at(position + Vector2(0, signf(vel.y) * 12.0)):
+		position = game.dungeon.move(position, Vector2(clampf(mid.x - position.x, -80.0 * d, 80.0 * d), 0), radius)[0]
 
 
 func tick_status(d: float) -> void:

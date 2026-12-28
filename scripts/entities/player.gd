@@ -35,8 +35,17 @@ var hit_count := 0
 var revive := 0.0
 var step_t := 0.0
 var gone := false ## walked out of the vault
+var spited := false
 var focus: Node2D ## what the interact button would use right now
 var shade_t := 0.0
+var locked := false ## standing in the exit circle, hands off the controls
+var fury := 0 ## fighters: stacks from kills
+var fury_t := 0.0
+var blood_t := 0.0 ## Bloodlust perk
+var mercy := 0 ## healers: hits until the next heal
+var steal := false ## this dash picks pockets
+var last_boo := 0.0
+var grave := Vector2.ZERO
 
 
 func setup(g: Game, s: Session.Slot) -> void:
@@ -55,6 +64,7 @@ func setup(g: Game, s: Session.Slot) -> void:
 	l.texture = Art.glow
 	l.texture_scale = 2.6
 	l.color = Color(game.theme.light)
+	safe_pos = position
 	l.energy = 1.0 / pow(game.team_size(), 0.8) # so four torches don't bleach the room
 	l.position = Vector2(0, -8)
 	add_child(l)
@@ -86,6 +96,53 @@ func airborne() -> bool:
 	return dash_t > 0.0
 
 
+func passive(id: String) -> bool:
+	return cls.passive == id
+
+
+func perk(id: String) -> int:
+	return slot.perk(id)
+
+
+## Seconds between attacks with this weapon, after pace and perks.
+func gap(w: Dictionary) -> float:
+	return float(w.cd) * Pace.v("atk") / (1.0 + 0.07 * perk("quick"))
+
+
+# --- the exit circle ----------------------------------------------------------------
+
+func lock_in(at: Vector2) -> void:
+	if locked:
+		return
+	locked = true
+	vel = Vector2.ZERO
+	knock = Vector2.ZERO
+	charge = 0.0
+	spin_t = 0.0
+	face_left = at.x < position.x
+	squash = Vector2(1.25, 0.8)
+	Sfx.play("equip", 0.6, 1.2)
+	game.fx.ring(center(), slot.color(), 26)
+
+
+func unlock() -> void:
+	if locked:
+		locked = false
+		Sfx.play("ui_back", 0.5)
+
+
+func _tick_locked(d: float) -> void:
+	vel = Vector2.ZERO
+	if pressed(InputFrame.CANCEL) or pressed(InputFrame.DASH) or not game.exit.open:
+		unlock()
+	elif pressed(InputFrame.SWAP) and game.can_betray(self):
+		game.break_truce(self)
+	step(d)
+	animate(d, false)
+	_pose_weapon()
+	queue_redraw()
+
+
 func pressed(b: int) -> bool:
 	return frame.has(b) and prev & b == 0
 
@@ -95,7 +152,7 @@ func relic(id: String) -> int:
 
 
 func move_speed() -> float:
-	return cls.spd * (1.0 + 0.12 * relic("boots")) * (1.35 if haste > 0 else 1.0) * speed_mult()
+	return cls.spd * Pace.v("hero") * (1.0 + 0.12 * relic("boots") + 0.05 * perk("swift") + 0.08 * Session.crew.get("wind", 0)) * (1.25 if blood_t > 0 else 1.0) * (1.35 if haste > 0 else 1.0) * speed_mult()
 
 
 func _physics_process(d: float) -> void:
@@ -104,16 +161,21 @@ func _physics_process(d: float) -> void:
 	prev = frame.buttons
 	frame = slot.source.sample(self) if not game.input_locked else InputFrame.new()
 	if not slot.alive:
-		_tick_downed(d)
+		if game.phase == Game.Phase.FINALE: _tick_ghost(d)
+		else: _tick_downed(d)
 		return
 	if hold > 0.0:
 		hold -= d
 		return
 	tick_status(d)
-	for k in ["invuln", "dash_cd", "atk_cd", "combo_t", "rage", "haste", "stone"]:
+	for k in ["invuln", "dash_cd", "atk_cd", "combo_t", "rage", "haste", "stone", "fury_t", "blood_t"]:
 		set(k, maxf(get(k) - d, 0.0))
 	special_cd = maxf(special_cd - d * (2.5 if haste > 0 else 1.0), 0.0)
 	swing_t += d
+	if fury_t <= 0.0: fury = 0
+	if locked:
+		_tick_locked(d)
+		return
 	_aim()
 	if pressed(InputFrame.DASH) and dash_cd <= 0.0 and frozen <= 0.0:
 		_dash(frame.move if frame.move != Vector2.ZERO else aim, 0.17)
@@ -123,11 +185,12 @@ func _physics_process(d: float) -> void:
 		shade_t -= d
 		if shade_t <= 0.0:
 			shade_t = 0.03
-			game.fx.ghost(spr.texture, position, Vector2(-8, -spr.texture.get_height()), face_left, slot.color())
+			game.fx.ghost(spr.texture, position, Vector2(-spr.texture.get_width() / 2.0, -spr.texture.get_height()), face_left, slot.color())
 		if dash_hits:
-			_hit_circle(14.0, weapon().dmg * 2.2, 160.0, dash_dir, swing_hit)
+			_hit_circle(14.0, weapon().dmg * (1.6 if steal else 2.2), 160.0, dash_dir, swing_hit)
 		if dash_t <= 0.0:
 			dash_hits = false
+			steal = false
 			game.fx.dust(position, 3)
 	else:
 		var want := frame.move * move_speed()
@@ -181,7 +244,7 @@ func _aim() -> void:
 func _dash(dir: Vector2, secs: float) -> void:
 	dash_dir = dir.normalized()
 	dash_t = secs
-	dash_cd = 0.62 * pow(0.7, relic("feather"))
+	dash_cd = 0.68 * pow(0.7, relic("feather")) * (1.0 - 0.12 * perk("nimble"))
 	invuln = maxf(invuln, secs + 0.08)
 	squash = Vector2(1.35, 0.7)
 	charge = 0.0
@@ -191,11 +254,16 @@ func _dash(dir: Vector2, secs: float) -> void:
 
 # --- attacks -----------------------------------------------------------------
 
+## Is the stairs or vault circle what the buttons would act on?
+func at_exit() -> bool:
+	return is_instance_valid(focus) and focus is Props.Exit
+
+
 func damage_mult() -> float:
-	var m := 1.0 + 0.4 * relic("dagger")
+	var m: float = 1.0 + 0.4 * relic("dagger") + 0.08 * perk("sharp") + 0.1 * Session.crew.get("war", 0) + 0.25 * slot.pact + 0.06 * fury
 	if relic("skull") > 0:
 		m += 0.6 * relic("skull") * (1.0 - float(slot.hp) / slot.max_hp)
-	return m * (2.0 if rage > 0 else 1.0)
+	return m * (2.0 if rage > 0 else 1.0) * Pace.v("atk")
 
 
 func _attack(d: float) -> void:
@@ -216,23 +284,23 @@ func _attack(d: float) -> void:
 			if held and atk_cd <= 0.0:
 				if charge == 0.0: Sfx.play("bow", 0.5, 1.2)
 				var was := charge
-				charge = minf(charge + d / 0.55, 1.0)
+				charge = minf(charge + d / (0.55 * Pace.v("atk") / (1.0 + 0.07 * perk("quick"))), 1.0)
 				if was < 1.0 and charge >= 1.0:
 					game.fx.star(center() + aim * 12, slot.color(), 10)
 					Sfx.play("tick", 0.4, 1.6)
 			elif charge > 0.0:
 				_loose(w, charge)
 				charge = 0.0
-				atk_cd = w.cd
+				atk_cd = gap(w)
 		"staff":
 			if held and atk_cd <= 0.0:
-				atk_cd = w.cd
+				atk_cd = gap(w)
 				_shoot(w, aim, 1.0)
 				Sfx.play("fireball", 0.6, 1.2 if w.boom > 0 else 1.7)
 				knock -= aim * 35.0
 		"throw":
 			if held and atk_cd <= 0.0 and not axe_out:
-				atk_cd = w.cd
+				atk_cd = gap(w)
 				axe_out = true
 				var p := _projectile(w, aim, 1.0)
 				p.look = "axe"
@@ -244,13 +312,13 @@ func _attack(d: float) -> void:
 
 
 func _start_swing(w: Dictionary) -> void:
-	atk_cd = w.cd
-	swing_len = clampf(w.cd * 0.33, 0.07, 0.17)
+	atk_cd = gap(w)
+	swing_len = clampf(gap(w) * 0.34, 0.08, 0.2)
 	swing_t = 0.0
 	swing_side = -swing_side
 	swing_hit = {}
 	combo = combo + 1 if combo_t > 0.0 else 1
-	combo_t = w.cd + 0.35
+	combo_t = gap(w) + 0.35
 	var heavy := combo % 3 == 0
 	swing_mult = 1.5 if heavy else 1.0
 	knock += aim * (75.0 if heavy else 45.0)
@@ -284,7 +352,7 @@ func _swing_hits(w: Dictionary) -> void:
 
 
 func _melee_hit(a: Actor, w: Dictionary, dmg: float, kb: float, dir: Vector2) -> void:
-	game.hurt(a, {"dmg": dmg, "dir": dir, "kb": kb, "src": self, "elem": w.elem, "crit": w.crit, "stun": w.stun, "leech": w.leech, "greed": w.greed, "heavy": swing_mult > 1.0 or w.dmg > 30.0, "at": a.center() - dir * a.radius})
+	game.hurt(a, {"melee": true, "dmg": dmg, "dir": dir, "kb": kb, "src": self, "elem": w.elem, "crit": w.crit, "stun": w.stun, "leech": w.leech, "greed": w.greed, "heavy": swing_mult > 1.0 or w.dmg > 30.0, "at": a.center() - dir * a.radius})
 
 
 func _hit_circle(r: float, dmg: float, kb: float, dir: Vector2, memory: Dictionary) -> void:
@@ -293,6 +361,7 @@ func _hit_circle(r: float, dmg: float, kb: float, dir: Vector2, memory: Dictiona
 			continue
 		memory[a] = true
 		_melee_hit(a, weapon(), dmg, kb, dir if dir != Vector2.ZERO else (a.center() - center()).normalized())
+		if steal: game.pickpocket(a, 0, position, self)
 
 
 func _projectile(w: Dictionary, dir: Vector2, mult: float) -> Projectile:
@@ -364,7 +433,7 @@ func _special(d: float) -> void:
 	if not armed():
 		_empty_handed()
 		return
-	special_cd = cls.cd
+	special_cd = cls.cd * (1.0 - 0.1 * perk("focus"))
 	Sfx.play("special", 0.45, 1.1)
 	game.fx.ring(center(), slot.color(), 26, 3, 0.25)
 	var w := weapon()
@@ -395,7 +464,7 @@ func _special(d: float) -> void:
 			Juice.stop(0.06, true)
 			Sfx.play("boom", 0.8)
 			for a: Actor in game.targets(self, false):
-				if a.position.distance_to(position) < 60.0 + a.radius:
+				if a.position.distance_to(position) < 60.0 + a.radius and not a.airborne():
 					game.hurt(a, {"dmg": w.dmg * 1.4, "hearts": 2, "dir": (a.position - position).normalized(), "kb": 280.0, "src": self, "stun": 1.1, "crit": 0.0, "elem": ""})
 			game.smash_props(position, 56.0, Vector2.UP)
 		"wizard":
@@ -407,9 +476,24 @@ func _special(d: float) -> void:
 				if a.position.distance_to(position) < 72.0 + a.radius:
 					game.hurt(a, {"dmg": 14.0, "hearts": 1, "dir": (a.position - position).normalized(), "kb": 60.0, "src": self, "elem": "ice", "crit": 0.0})
 					a.frozen = 0.8 if a is Player or a is Boss else 2.0
-		"lizard":
+		"cleric":
+			game.zone("heal", position, 48.0, 5.0, self, w.dmg * 0.5)
+			game.fx.ring(position, Color("ffe9a8"), 56, 6, 0.5)
+			Sfx.play("revive", 0.5, 1.2)
+		"doctor":
+			var at := position + aim * 46.0
+			if game.dungeon.opaque_at(at): at = position + aim * 14.0
+			game.zone("poison", at, 44.0, 5.0, self, maxf(w.dmg * 0.45, 8.0))
+			game.fx.ring(at, Color("8fdc5a"), 50, 6, 0.5)
+			Sfx.play("glass", 0.8, 0.7)
+		"pumpkin":
+			for i in 3:
+				game.lob(self, position + aim.rotated((i - 1) * 0.42) * (62.0 + 12.0 * (i % 2)), maxf(w.dmg * 1.4, 26.0), 34.0)
+			Sfx.play("swing", 0.8, 0.6)
+		"lizard", "bandit":
 			swing_hit = {}
 			_dash(aim, 0.24)
+			steal = Heroes.LIST[slot.hero].cls == "bandit"
 			dash_hits = true
 			invuln = 0.4
 			Sfx.play("teleport", 0.4, 1.4)
@@ -418,6 +502,10 @@ func _special(d: float) -> void:
 # --- items ----------------------------------------------------------------------
 
 func _use(d: float) -> void:
+	focus = game.interactable(self)
+	if at_exit() and pressed(InputFrame.SWAP) and game.can_betray(self):
+		game.break_truce(self)
+		return
 	if pressed(InputFrame.SWAP) and slot.weapons.size() > 1 and not axe_out:
 		slot.active = 1 - slot.active
 		refresh_weapon()
@@ -428,16 +516,15 @@ func _use(d: float) -> void:
 		_toss()
 	if pressed(InputFrame.POTION) and slot.potion != "":
 		_drink()
-	focus = game.interactable(self)
 	if focus is Player:
 		var ally := focus as Player
 		if frame.has(InputFrame.INTERACT):
-			ally.revive += d / 1.8
+			ally.revive += d / 1.5 * (1.0 + 0.4 * perk("medic")) * (2.0 if passive("mercy") else 1.0)
 			if ally.revive >= 1.0:
-				ally.get_up(0.5)
+				ally.get_up(0.5 + 0.2 * perk("medic"))
 	elif focus and pressed(InputFrame.INTERACT):
-		if focus is Props.Chest: (focus as Props.Chest).open(self)
-		elif focus is Pickup: game.collect(focus, self)
+		if focus is Pickup: game.collect(focus, self)
+		else: focus.use(self)
 
 
 func _empty_handed() -> void:
@@ -479,7 +566,12 @@ func _drink() -> void:
 		return
 	slot.potion = ""
 	match id:
-		"red": heal(4)
+		"red":
+			heal(4)
+			if perk("alchemist") > 0: # pour some out for the crew
+				for q: Player in game.living():
+					if q != self and q.position.distance_to(position) < 90.0:
+						q.heal(2 * perk("alchemist"))
 		"yellow": rage = 8.0
 		"blue": haste = 8.0
 		"green": stone = 6.0
@@ -503,6 +595,13 @@ func take_hit(info: Dictionary, hearts: int) -> bool:
 	if not slot.alive or gone or invuln > 0.0 or dash_t > 0.0:
 		return false
 	var dir: Vector2 = info.get("dir", Vector2.ZERO)
+	if perk("thick") > 0 and randf() < 0.1 * perk("thick"):
+		invuln = 0.5
+		game.fx.text(position + Vector2(0, -28), "SHRUGGED OFF", Color("5fb0ff"))
+		Sfx.play("clang", 0.6, 0.8)
+		return true
+	if passive("tank") and hearts > 1:
+		hearts -= 1
 	if shielded:
 		shielded = false
 		invuln = 0.8
@@ -515,8 +614,16 @@ func take_hit(info: Dictionary, hearts: int) -> bool:
 		knock = Vector2.ZERO
 	else:
 		knock = dir * minf(float(info.get("kb", 120.0)), 260.0)
+	if hearts >= slot.hp and slot.second_wind > 0:
+		slot.second_wind -= 1
+		hearts = slot.hp - 1
+		game.fx.ring(center(), Art.GOLD, 60, 8)
+		game.fx.text(position + Vector2(0, -34), "SECOND WIND!", Art.GOLD, 16, 1.2)
+		Sfx.play("revive", 0.7)
+		blood_t = 3.0
 	slot.hp -= hearts
 	hp = slot.hp
+	locked = false
 	invuln = 0.38 if info.get("src") is Player else 0.85
 	stagger = 0.12
 	charge = 0.0
@@ -538,6 +645,9 @@ func take_hit(info: Dictionary, hearts: int) -> bool:
 
 func go_down(dir: Vector2) -> void:
 	slot.alive = false
+	locked = false
+	grave = position
+	last_boo = 1.0
 	slot.downs += 1
 	revive = 0.0
 	vel = Vector2.ZERO
@@ -558,6 +668,32 @@ func go_down(dir: Vector2) -> void:
 
 func _tick_downed(d: float) -> void:
 	revive = maxf(revive - d * 0.15, 0.0)
+	queue_redraw()
+
+
+## At the vault the dead don't leave. They float about and shove whoever is still counting gold.
+func _tick_ghost(d: float) -> void:
+	last_boo = maxf(last_boo - d, 0.0)
+	anim_t += d * 6.0
+	position += frame.move * 105.0 * d
+	var half := Game.VIEW / game.cam.zoom.x / 2.0 - Vector2(12, 12)
+	position = game.cam.position + (position - game.cam.position).clamp(-half, half)
+	if frame.move.x != 0.0: face_left = frame.move.x < 0
+	if pressed(InputFrame.ATTACK) and last_boo <= 0.0:
+		last_boo = 2.6
+		game.fx.ring(center(), Color("bfe6ff"), 40, 5, 0.35)
+		game.fx.text(position + Vector2(0, -26), "BOO!", Color("bfe6ff"), 16, 0.9)
+		Sfx.play("magic", 0.5, 0.5)
+		for p: Player in game.living():
+			var to := p.position - position
+			if to.length() < 40.0 and p.dash_t <= 0.0:
+				if p.locked: # each ghost can pull somebody off the door once, not forever
+					if spited: continue
+					spited = true
+					p.unlock()
+				p.knock = (to.normalized() if to != Vector2.ZERO else Vector2.RIGHT) * 260.0
+				p.chill = 0.7
+				p.squash = Vector2(0.7, 1.3)
 	queue_redraw()
 
 
@@ -619,6 +755,13 @@ func _draw() -> void:
 	var c := slot.color()
 	if not slot.alive:
 		if gone: return
+		if game.phase == Game.Phase.FINALE:
+			draw_texture(Art.t("icon_skull"), grave - position + Vector2(-5, -8))
+			var f := Art.hero_frame(Heroes.LIST[slot.hero].spr, false, anim_t)
+			draw_set_transform(Vector2(0, -4 + sin(anim_t * 0.6) * 2.0), 0, Vector2(-1 if face_left else 1, 1))
+			draw_texture(f, Vector2(-f.get_width() / 2.0, -f.get_height()), Color(0.7, 0.9, 1.0, 0.5 if last_boo <= 0.0 else 0.25))
+			draw_set_transform(Vector2.ZERO)
+			return
 		draw_set_transform(Vector2(0, 1), 0, Vector2(1, 0.45))
 		draw_arc(Vector2.ZERO, 14, 0, TAU, 28, Color(c, 0.5), 1.5)
 		if revive > 0: draw_arc(Vector2.ZERO, 14, -PI / 2, -PI / 2 + TAU * revive, 28, Color.WHITE, 3.0)
@@ -635,7 +778,16 @@ func _draw() -> void:
 	if charge > 0.05:
 		draw_rect(Rect2(-8, -27, 16, 3), Art.INK)
 		draw_rect(Rect2(-7, -26, 14 * charge, 1), Color.WHITE if charge >= 1.0 else c)
-	if not armed():
+	if locked:
+		var bob := sin(Time.get_ticks_msec() * 0.006)
+		var at := Vector2(0, -spr.texture.get_height() - 4 + bob) # a little padlock
+		draw_rect(Rect2(at - Vector2(5, 5), Vector2(10, 8)), Art.INK)
+		draw_arc(at - Vector2(0, 4), 3.0, PI, TAU, 8, Art.INK, 4.0)
+		draw_arc(at - Vector2(0, 4), 3.0, PI, TAU, 8, c.lightened(0.3), 1.6)
+		draw_rect(Rect2(at - Vector2(4, 4), Vector2(8, 6)), c.lightened(0.3))
+		draw_rect(Rect2(at - Vector2(0.5, 2), Vector2(1, 2)), Art.INK)
+		draw_arc(Vector2(0, 0), 12, 0, TAU, 28, c, 1.5)
+	elif not armed():
 		Art.text(self, Vector2(0, -27), "UNARMED", Color(1, 0.45, 0.4, 0.65 + 0.35 * sin(anim_t)), 8, 1)
 	if shielded:
 		draw_arc(Vector2(0, -9), 12, 0, TAU, 24, Color(0.36, 0.72, 1.0, 0.35), 1.0)

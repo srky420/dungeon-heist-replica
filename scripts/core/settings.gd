@@ -2,7 +2,7 @@ extends Node
 ## Player-facing options, saved to user://settings.cfg.
 
 const PATH := "user://settings.cfg"
-var data := {"shake": 1.0, "flashes": true, "sfx": 0.8, "music": 0.5, "rumble": true, "fullscreen": false, "length": 1}
+var data := {"shake": 1.0, "flashes": true, "sfx": 0.8, "music": 0.5, "rumble": true, "fullscreen": false, "length": 1, "pace": 1}
 
 
 func _ready() -> void:

@@ -10,19 +10,23 @@ var strafe_t := 0.0
 var react := 0.0
 var tapping := false
 var greed := randf() ## above 0.6 = will turn on the team
-var strike_t := randf_range(0.5, 5.5)
+var strike_t := randf_range(0.2, 2.6)
 var grudge: Player
 var last_hp := 0
 var room_goal: DungeonGen.Room
 var bored := 0.0
 var skip_loot := 0.0
+var after: Pickup ## loot I've decided to fetch. Sticking to it beats dithering at the edge of its range.
 
 
 func sample(p: Player) -> InputFrame:
 	var f := InputFrame.new()
 	var g := p.game
 	var d := p.get_physics_process_delta_time()
-	if g.phase == Game.Phase.OVER or not p.slot.alive:
+	if g.phase == Game.Phase.OVER:
+		return f
+	if not p.slot.alive:
+		if g.phase == Game.Phase.FINALE: _haunt(p, g, f)
 		return f
 	strafe_t -= d
 	react -= d
@@ -54,7 +58,7 @@ func sample(p: Player) -> InputFrame:
 
 
 func _walk(p: Player, g: Game, to: Vector2, d: float) -> Vector2:
-	if p.position.distance_to(to) < 130.0 and g.dungeon.sees(p.position, to) and g.dungeon.sees(p.position + Vector2(5, 5), to) and g.dungeon.sees(p.position - Vector2(5, 5), to):
+	if p.position.distance_to(to) < 130.0 and g.dungeon.walkable(p.position, to) and g.dungeon.walkable(p.position + Vector2(5, 5), to) and g.dungeon.walkable(p.position - Vector2(5, 5), to):
 		path.clear()
 		return (to - p.position).normalized()
 	path_t -= d
@@ -75,13 +79,13 @@ func _fight(p: Player, g: Game, f: InputFrame, foe: Actor, d: float) -> void:
 	var sees := g.dungeon.sees(p.position, foe.position)
 	var want: float = 95.0 if ranged else w.rng * 0.85 + foe.radius
 	f.aim = to.normalized()
-	if not sees or dist > want + 8.0:
+	if not sees or dist > want + 8.0 or not ranged and not g.dungeon.walkable(p.position, foe.position):
 		f.move = _walk(p, g, foe.position, d)
 	elif dist < want * 0.55 and ranged:
 		f.move = -to.normalized()
 	else:
 		f.move = to.orthogonal().normalized() * strafe * 0.8
-	var danger := foe is Enemy and (foe as Enemy).state in ["wind", "slam_w", "leap"] and dist < 58.0
+	var danger := foe is Enemy and (foe as Enemy).state in ["wind", "slam_w", "leap", "spin"] and dist < 58.0
 	if danger and not ranged:
 		f.move = -to.normalized()
 	if foe is Player and (foe as Player).swing_t < 0.1 and dist < 40.0 and randf() < 0.05:
@@ -105,7 +109,7 @@ func _dodge(p: Player, g: Game, f: InputFrame) -> void:
 				react = randf_range(0.3, 1.2)
 				if randf() < 0.6:
 					f.move = pr.vel.orthogonal().normalized() * strafe
-					f.buttons |= InputFrame.DASH
+					if not g.dungeon.solid_at(p.position + f.move * 46.0): f.buttons |= InputFrame.DASH
 				return
 
 
@@ -135,7 +139,10 @@ func _calm(p: Player, g: Game, f: InputFrame, d: float) -> void:
 			break
 	# Grab better gear, but leave the chests for humans to open.
 	skip_loot -= d
-	bored = maxf(bored - d * 0.3, 0.0)
+	var ahead: Player = leader if leader else g.living()[0]
+	if ahead != p and p.position.distance_to(ahead.position) > 190.0: # the camera is shared: don't hold everyone back for loot
+		skip_loot = maxf(skip_loot, 3.0)
+	bored = maxf(bored - d * 0.06, 0.0)
 	for k in g.pickups:
 		if skip_loot > 0.0:
 			break
@@ -144,16 +151,24 @@ func _calm(p: Player, g: Game, f: InputFrame, d: float) -> void:
 			return
 		if k.tossed_by and k.age < 10.0:
 			continue
-		if k.kind == "weapon" and k.price == 0 and k.age > 2.5 and k.rarity > p.weapon().rarity and k.position.distance_to(p.position) < 90.0:
+		if k.kind == "weapon" and k.price == 0 and k.age > 2.5 and k.rarity > p.weapon().rarity and k.position.distance_to(p.position) < (150.0 if k == after else 90.0):
+			after = k
 			_go_use(p, g, f, k.position, d)
 			return
-		if k.kind in ["relic", "potion"] and k.price == 0 and k.age > 3.5 and k.position.distance_to(p.position) < 90.0 and (k.kind == "relic" or p.slot.potion == ""):
+		if k.kind in ["relic", "potion"] and k.price == 0 and k.age > 3.5 and k.position.distance_to(p.position) < (150.0 if k == after else 90.0) and (k.kind == "relic" or p.slot.potion == ""):
+			after = k
 			_go_use(p, g, f, k.position, d)
 			return
+	if g.exit and g.exit.open and leader and (leader.locked or g.exit.holds(leader)):
+		_board(p, g, f, d)
+		return
 	if leader:
 		var spot := leader.position + Vector2.from_angle(p.slot.index * 2.1) * 26.0
 		if p.position.distance_to(spot) > 24.0 and p.position.distance_to(leader.position) > 30.0:
 			f.move = _walk(p, g, spot if not g.dungeon.solid_at(spot) else leader.position, d)
+		return
+	if p != g.living()[0] and g.exit and g.exit.open and g.exit.holds(g.living()[0]):
+		_board(p, g, f, d)
 		return
 	if p != g.living()[0]:
 		var q: Player = g.living()[0]
@@ -161,6 +176,24 @@ func _calm(p: Player, g: Game, f: InputFrame, d: float) -> void:
 			f.move = _walk(p, g, q.position, d)
 		return
 	_explore(p, g, f, d)
+
+
+## Walk into the exit circle and lock in.
+func _board(p: Player, g: Game, f: InputFrame, d: float) -> void:
+	if p.locked: return
+	var spot := g.exit.position + Vector2.from_angle(p.slot.index * TAU / 4) * 15.0
+	if p.position.distance_to(spot) > 9.0 and not (g.exit.holds(p) and randf() < 0.01): f.move = _walk(p, g, spot, d)
+	elif p.at_exit() and tapping: f.buttons |= InputFrame.INTERACT
+	elif not p.at_exit(): f.move = Vector2.from_angle(randf() * TAU) # something else is underfoot
+
+
+## Dead at the vault? Go and bother the living.
+func _haunt(p: Player, g: Game, f: InputFrame) -> void:
+	var q := g.nearest_player(p.position)
+	if q == null: return
+	var to := q.position - p.position
+	if to.length() > 20.0: f.move = to.normalized()
+	elif randf() < 0.05: f.buttons |= InputFrame.ATTACK
 
 
 func _go_use(p: Player, g: Game, f: InputFrame, at: Vector2, d: float) -> void:
@@ -174,20 +207,20 @@ func _go_use(p: Player, g: Game, f: InputFrame, at: Vector2, d: float) -> void:
 
 ## With no human left standing, the first bot leads the way.
 func _explore(p: Player, g: Game, f: InputFrame, d: float) -> void:
-	for c: Props.Chest in g.chests:
-		if skip_loot <= 0.0 and not c.opened and c.position.distance_to(p.position) < 160.0:
+	for c: Node2D in g.usables:
+		if skip_loot <= 0.0 and c.can_use(p) and (not c is Props.Shrine or p.slot.hp > 5) and c.position.distance_to(p.position) < 160.0 and g.dungeon.revealed.has(g.dungeon.region_at(c.position)):
 			_go_use(p, g, f, c.position, d)
 			return
 	if g.exit and g.exit.open:
-		f.move = _walk(p, g, g.exit.position, d) if p.position.distance_to(g.exit.position) > 8.0 else Vector2.ZERO
+		_board(p, g, f, d)
 		return
 	var best: DungeonGen.Room = null
 	var bd := 1e9
-	if room_goal and g.dungeon.gen.rooms.has(room_goal) and not (room_goal.cleared if room_goal.type in ["combat", "elite", "boss"] else room_goal.visited):
+	if room_goal and g.dungeon.gen.rooms.has(room_goal) and not (room_goal.cleared if room_goal.type in ["fight", "boss"] else room_goal.visited):
 		best = room_goal # stick with a decision instead of dithering between two rooms
 		bd = 0.0
 	for r in g.dungeon.gen.rooms:
-		var done := r.cleared if r.type in ["combat", "elite", "boss"] else r.visited
+		var done := r.cleared if r.type in ["fight", "boss"] else r.visited
 		if done:
 			continue
 		var dd := p.position.distance_to(g.dungeon.pos_of(r.center())) + (5000.0 if r.type == "boss" else 0.0)
@@ -208,29 +241,35 @@ func _finale(p: Player, g: Game, f: InputFrame, d: float) -> void:
 					nd = q.position.distance_to(p.position)
 					grudge = q
 		last_hp = p.slot.hp
-		if greed > 0.6 and g.living().size() > 1:
-			strike_t -= d
-			if strike_t <= 0.0 and not _ok(grudge, p):
+		if not _ok(grudge, p):
+			if g.traitor == p or greed > 0.85: # finish what I started, weakest first
 				var low := 999
 				for q: Player in g.living():
 					if q != p and q.slot.hp < low:
 						low = q.slot.hp
 						grudge = q
+			elif is_instance_valid(g.traitor) and _ok(g.traitor, p):
+				grudge = g.traitor
 		if _ok(grudge, p):
 			_fight(p, g, f, grudge, d)
 			return
 	else:
 		last_hp = p.slot.hp
+		if greed > 0.6 and g.can_betray(p): # wait until the others have let their guard down
+			if g.living().any(func(q: Player) -> bool: return q != p and q.locked): strike_t -= d
+			if strike_t <= 0.0:
+				f.buttons |= InputFrame.SWAP if tapping else 0
+				return
 	var coin: Pickup = null
 	var bd := 130.0
 	for k in g.pickups:
 		if k.kind == "coin" and k.position.distance_to(p.position) < bd:
 			bd = k.position.distance_to(p.position)
 			coin = k
-	if coin and g.finale_t > 15.0:
+	if coin and g.finale_t > 15.0 and not p.locked:
 		f.move = _walk(p, g, coin.position, d)
-	elif p.position.distance_to(g.exit.position) > 18.0 + p.slot.index * 4.0:
-		f.move = _walk(p, g, g.exit.position, d)
+	elif g.exit.open:
+		_board(p, g, f, d)
 
 
 func _ok(q: Player, me: Player) -> bool:

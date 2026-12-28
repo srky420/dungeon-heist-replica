@@ -11,7 +11,7 @@ var _bar := 0.0
 var _pause_i := 0
 var _t := 0.0
 
-const OPTIONS := ["RESUME", "SCREEN SHAKE", "FLASHES", "SOUND", "MUSIC", "RUMBLE", "FULLSCREEN", "QUIT TO LOBBY"]
+const OPTIONS := ["RESUME", "SCREEN SHAKE", "FLASHES", "SOUND", "MUSIC", "RUMBLE", "FULLSCREEN", "COMBAT SPEED", "QUIT TO LOBBY"]
 
 
 func _ready() -> void:
@@ -48,6 +48,8 @@ func _input(ev: InputEvent) -> void:
 		return
 	var key := (ev as InputEventKey).physical_keycode if ev is InputEventKey else KEY_NONE
 	var btn := (ev as InputEventJoypadButton).button_index if ev is InputEventJoypadButton else JOY_BUTTON_INVALID
+	if key == KEY_ESCAPE and not get_tree().paused and game.players.any(func(p: Player) -> bool: return p.locked and p.slot.device == "kbm"):
+		return # that Esc means "let go of the door"
 	if key == KEY_ESCAPE or btn == JOY_BUTTON_START:
 		_toggle_pause()
 		return
@@ -62,6 +64,8 @@ func _input(ev: InputEvent) -> void:
 
 
 func _toggle_pause() -> void:
+	if game.input_locked and not get_tree().paused: # between levels, or choosing a deal
+		return
 	get_tree().paused = not get_tree().paused
 	_pause_i = 0
 	Sfx.play("ui_ok" if get_tree().paused else "ui_back", 0.5)
@@ -73,8 +77,12 @@ func _move(n: int) -> void:
 
 
 func _change(n: int) -> void:
-	var k: String = ["", "shake", "flashes", "sfx", "music", "rumble", "fullscreen", ""][_pause_i]
+	var k: String = ["", "shake", "flashes", "sfx", "music", "rumble", "fullscreen", "pace", ""][_pause_i]
 	if k == "":
+		return
+	if k == "pace":
+		Settings.put(k, wrapi(int(Settings.data.pace) + n, 0, Pace.PRESETS.size()))
+		Sfx.play("ui_move", 0.8)
 		return
 	if Settings.data[k] is bool:
 		Settings.put(k, not Settings.data[k])
@@ -87,10 +95,11 @@ func _change(n: int) -> void:
 func _pick() -> void:
 	match _pause_i:
 		0: _toggle_pause()
-		7:
+		8:
 			get_tree().paused = false
+			if game.phase != Game.Phase.OVER: Session.settle("quit", [], game.floor_num) # keep the XP earned so far
 			Juice.reset()
-			Sfx.music(0.0)
+			Sfx.track("camp")
 			get_tree().change_scene_to_file("res://scenes/menu.tscn")
 		_: _change(1)
 
@@ -108,6 +117,8 @@ func _draw() -> void:
 		_boss_bar()
 	if game.phase == Game.Phase.FINALE:
 		_finale()
+	if is_instance_valid(game.exit) and game.exit.open and game.phase != Game.Phase.OVER and not game.living().is_empty():
+		_exit_cards()
 	if not get_tree().paused:
 		_banner()
 	_offscreen()
@@ -125,9 +136,14 @@ func _panel(p: Player) -> void:
 	var c := s.color()
 	draw_rect(Rect2(o, Vector2(128, 32)), Color(0.06, 0.05, 0.09, 0.72))
 	draw_rect(Rect2(o, Vector2(2, 32)) if not right else Rect2(o + Vector2(126, 0), Vector2(2, 32)), c)
-	var tex := Art.t(Heroes.LIST[s.hero].spr + "_idle_anim_f0")
-	draw_texture_rect_region(tex, Rect2(o + Vector2(5, 4), Vector2(16, 18)), Rect2(0, 8, 16, 18), Color.WHITE if s.alive else Color(0.35, 0.3, 0.35))
-	Art.text(self, o + Vector2(13, 30), s.label().replace("BOT ", "B"), c, 8, 1)
+	var tex := Art.hero_frame(Heroes.LIST[s.hero].spr, false, 0.0)
+	var top := maxi(tex.get_height() - 20, 0)
+	draw_texture_rect_region(tex, Rect2(o + Vector2(5, 4), Vector2(16, 18)), Rect2(tex.get_width() / 2 - 8, top, 16, 18), Color.WHITE if s.alive else Color(0.35, 0.3, 0.35))
+	Art.text(self, o + Vector2(13, 30), s.label(), c, 8, 1)
+	if s.profile >= 0: # XP toward the next level
+		var xp := Perks.progress(int(s.save().xp) + Session.run_xp)
+		draw_rect(Rect2(o + Vector2(24, 29.5), Vector2(40, 1.5)), Color(1, 1, 1, 0.12))
+		draw_rect(Rect2(o + Vector2(24, 29.5), Vector2(40.0 * xp[1] / xp[2], 1.5)), Color("b48cff"))
 	for i in ceili(s.max_hp / 2.0):
 		var v: int = s.hp - i * 2
 		var n := "ui_heart_full" if v >= 2 else ("ui_heart_half" if v == 1 else "ui_heart_empty")
@@ -171,6 +187,8 @@ func _to_screen(p: Vector2) -> Vector2:
 
 
 func _prompt(p: Player) -> void:
+	if p.slot.alive and p.slot.device != "bot" and (p.locked or p.at_exit()) and game.phase != Game.Phase.OVER and is_instance_valid(game.exit):
+		return # the cards under the circle cover it
 	if not p.slot.alive or not is_instance_valid(p.focus) or p.focus.is_queued_for_deletion() or p.slot.device == "bot" or game.phase == Game.Phase.OVER:
 		return
 	var key := InputSource.prompt(p.slot.device, "interact")
@@ -190,6 +208,48 @@ func _prompt(p: Player) -> void:
 	Art.text(self, q + Vector2(-w / 2 + 8 + kw, -h + 11), info[0], info[2])
 	if info[1] != "":
 		Art.text(self, q + Vector2(-w / 2 + 5, -4), info[1], Color(0.85, 0.82, 0.78))
+
+
+## At the stairs and the vault: one small card per hero under the circle, so nobody's buttons cover anybody else's.
+func _exit_cards() -> void:
+	var ex := game.exit
+	var crew := game.living()
+	if not crew.any(func(p: Player) -> bool: return p.locked or ex.holds(p)):
+		return
+	const W := 86.0
+	var w := crew.size() * (W + 4) - 4
+	var deep := 40.0 if game.truce else 27.0
+	var q := _to_screen(ex.global_position + Vector2(0, ex.radius + 8))
+	q.x = clampf(q.x, w / 2 + 4, size.x - w / 2 - 4)
+	q.y = clampf(q.y, 80, size.y - deep - 46)
+	var n := crew.size()
+	var r := ex.ready_count()
+	var msg := "%d OF %d LOCKED IN" % [r, n]
+	if r == n: msg = "LEAVING IN %d" % ceili(maxf(ex.wait() * (1.0 - ex.progress), 0.0)) if ex.final else "HERE WE GO"
+	Art.text(self, q + Vector2(0, 7), msg, Color("8fe89a") if r == n else Art.CREAM, 8, 1)
+	for i in n:
+		var p: Player = crew[i]
+		var o := q + Vector2(-w / 2 + i * (W + 4), 12)
+		var here := p.locked or ex.holds(p)
+		var human := p.slot.device != "bot"
+		draw_rect(Rect2(o, Vector2(W, deep)), Color(0.06, 0.05, 0.09, 0.88 if here else 0.6))
+		draw_rect(Rect2(o, Vector2(W, 2)), p.slot.color())
+		Art.text(self, o + Vector2(4, 11), p.slot.label(), p.slot.color())
+		var st := "READY" if p.locked else ("..." if here else "NOT HERE")
+		Art.text(self, o + Vector2(W - 4, 11), st, Color("8fe89a") if p.locked else Color(0.62, 0.58, 0.68), 8, 2)
+		if not human or not here:
+			continue
+		if p.locked: _key_row(p, o + Vector2(4, 15), "cancel", "BACK OUT", Color(0.8, 0.77, 0.86))
+		else: _key_row(p, o + Vector2(4, 15), "interact", ("SPLIT IT" if game.truce else "LEAVE") if ex.final else "GO DOWN", Color("8fe89a"))
+		if game.can_betray(p): _key_row(p, o + Vector2(4, 28), "swap", "BETRAY", Color("ff6a55"))
+
+
+func _key_row(p: Player, o: Vector2, action: String, label: String, col: Color) -> void:
+	var key := InputSource.prompt(p.slot.device, action)
+	var kw := Art.text_w(key) + 5
+	draw_rect(Rect2(o, Vector2(kw, 10)), p.slot.color())
+	Art.text(self, o + Vector2(3, 8), key, Art.INK, 8, 0, 0)
+	Art.text(self, o + Vector2(kw + 4, 8), label, col)
 
 
 func _minimap() -> void:
@@ -217,8 +277,9 @@ func _minimap() -> void:
 		match r.type:
 			"boss": col = Art.RED
 			"treasure": col = Art.GOLD
-			"shop": col = Color("5cb8ff")
-			"elite": col = Color("d17bff") if not r.cleared else col
+			"camp": col = Color("ffa04a")
+			"shrine": col = Color("ff8a9a")
+			"challenge": col = Color("d17bff") if not r.cleared else col
 		draw_rect(Rect2(q + Vector2(1, 1), cs - Vector2(4, 3)), Color(col, 1.0 if r.visited else 0.6))
 	var lead := game.living()
 	if not lead.is_empty() and int(_t * 3.0) % 2 == 0:
@@ -238,23 +299,20 @@ func _boss_bar() -> void:
 
 func _finale() -> void:
 	var n := game.living().size()
-	var pot := game.pot()
+	var pot := roundi(game.pot() * float(Session.plan().pay))
 	var cx := size.x / 2
 	if game.truce_t > 0.0:
-		if n > 1:
-			Art.text(self, Vector2(cx, 26), "TRUCE ENDS IN %d" % ceili(game.truce_t), Art.GOLD, 16, 1)
 		return
+	draw_rect(Rect2(cx - 100, 5, 200, 56), Color(0.06, 0.05, 0.09, 0.6))
 	Art.text(self, Vector2(cx, 20), "POT  %d" % pot, Art.GOLD, 16, 1)
-	if n > 1:
-		Art.text(self, Vector2(cx, 31), "SPLIT %d WAYS = %d EACH" % [n, pot / n], Art.CREAM, 8, 1)
-		var urge := 0.6 + 0.4 * sin(_t * 5.0)
-		Art.text(self, Vector2(cx, 41), "ONE LESS HERO = %d EACH" % (pot / (n - 1)), Color(1, 0.35, 0.3, urge), 8, 1)
-	var low := game.finale_t < 15.0
-	Art.text(self, Vector2(cx, 56 if low else 52), "COLLAPSE IN %d" % ceili(game.finale_t), Art.RED if low else Art.CREAM, 16 if low else 8, 1)
-	if game.exit.open:
-		var q := _to_screen(game.exit.global_position + Vector2(0, 52))
-		var msg := "%d OF %d IN THE LIGHT" % [game.exit.inside, game.exit.need] if n > 1 else "GET OUT"
-		Art.text(self, q, msg, Art.CREAM, 8, 1)
+	if game.truce:
+		var bonus := Session.trust_bonus()
+		Art.text(self, Vector2(cx, 32), "SPLIT:  %d EACH  (+%d%% TRUST)" % [roundi(pot * (1.0 + bonus) / n), roundi(bonus * 100)], Color("8fe89a"), 8, 1)
+		Art.text(self, Vector2(cx, 43), "TAKE IT ALL:  %d" % pot, Color(1, 0.42, 0.34, 0.65 + 0.35 * sin(_t * 5.0)), 8, 1)
+	elif n > 1:
+		Art.text(self, Vector2(cx, 32), "%d STANDING = %d EACH" % [n, pot / n], Art.CREAM, 8, 1)
+	var low := game.finale_t < 20.0
+	Art.text(self, Vector2(cx, 58 if low else 54), "COLLAPSE IN %d" % ceili(game.finale_t), Art.RED if low else Color(0.7, 0.66, 0.76), 16 if low else 8, 1)
 
 
 func _banner() -> void:
@@ -301,7 +359,8 @@ func _pause() -> void:
 			4: v = "%d%%" % roundi(Settings.data.music * 100)
 			5: v = "ON" if Settings.data.rumble else "OFF"
 			6: v = "ON" if Settings.data.fullscreen else "OFF"
-		var y := 78 + i * 16
+			7: v = Pace.label()
+		var y := 74 + i * 15
 		var c := Art.GOLD if i == _pause_i else Art.CREAM
 		if i == _pause_i:
 			draw_rect(Rect2(cx - 110, y - 10, 220, 14), Color(1, 1, 1, 0.08))

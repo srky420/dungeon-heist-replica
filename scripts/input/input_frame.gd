@@ -9,6 +9,7 @@ const INTERACT := 8
 const POTION := 16
 const SWAP := 32
 const DROP := 64
+const CANCEL := 128
 
 var move := Vector2.ZERO
 var aim := Vector2.ZERO ## ZERO means "aim for me"

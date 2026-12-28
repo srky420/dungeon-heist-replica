@@ -39,6 +39,11 @@ const ICONS := {
 	"storm": ["....####..", "...#yy#...", "..#yy#....", ".#yyyy##..", "..##yyy#..", "...#yy#...", "..#y#.....", "..##......"],
 	"dagger": ["........##", ".......#c#", "......#cw#", ".....#cw#.", ".#..#cw#..", ".##rcw#...", "..#n##....", ".#n#.##..."],
 	"bombs": ["......#yr.", ".....#.#..", "..####....", ".#sBBB#...", "#sBBBBB#..", "#BBBBBB#..", ".#BBBB#...", "..####...."],
+	"cross": ["...####...", "...#ww#...", ".###ww###.", ".#wwwwww#.", ".#wwwwww#.", ".###ww###.", "...#ww#...", "...####..."],
+	"flag": [".##.......", "#n####....", "#nrrrr###.", "#nrrrrrr#.", "#nrrrr###.", "#n####....", "#n#.......", "###......."],
+	"wing": ["....#####.", "..##wwww#.", ".#wwwccw#.", "#wwccw##..", "#wccw#....", "#wcw#.....", ".#w#......", "..#......."],
+	"feast": ["...####...", "..#nnnn#..", ".#noooon#.", ".#noooon#.", "..#nnnn#..", "...#ww#...", "..#w##w#..", "...#..#..."],
+	"skullking": ["#y#yy#y#..", "#yyyyyy#..", ".######...", "#wwwwww#..", "#r#ww#r#..", "#wwwwww#..", ".#w##w#...", "..####...."],
 	"shield": ["##########", "#bbbyybbb#", "#bbbyybbb#", "#yyyyyyyy#", "#BbbyybbB#", ".#BbyybB#.", "..#BbbB#..", "...####..."],
 }
 
@@ -86,6 +91,20 @@ func anim(n: String) -> Array:
 	return _anims.get(n, [])
 
 
+## One frame of a character, whatever its pack calls the animation.
+func hero_frame(spr: String, run: bool, t: float) -> Texture2D:
+	var f := anim(spr + ("_run_anim" if run else "_idle_anim"))
+	if f.is_empty(): f = anim(spr + "_anim")
+	return f[int(t) % f.size()]
+
+
+## Draw a character standing on `feet`, scaled.
+func hero(ci: CanvasItem, spr: String, feet: Vector2, scale: float, run := false, t := 0.0, mod := Color.WHITE) -> void:
+	var f := hero_frame(spr, run, t)
+	var s := f.get_size() * scale
+	ci.draw_texture_rect(f, Rect2(feet - Vector2(s.x / 2, s.y), s), false, mod)
+
+
 func flash_mat() -> ShaderMaterial:
 	var m := ShaderMaterial.new()
 	m.shader = FLASH_SHADER
@@ -126,3 +145,17 @@ func text(ci: CanvasItem, pos: Vector2, s: String, col := CREAM, size := 8, alig
 
 func text_w(s: String, size := 8, bold := false) -> float:
 	return (FONT_B if bold else FONT).get_string_size(s, HORIZONTAL_ALIGNMENT_LEFT, -1, size).x
+
+
+func wrap(s: String, width: float, size := 8) -> PackedStringArray:
+	var out := PackedStringArray()
+	var line := ""
+	for w in s.split(" "):
+		var test := w if line == "" else line + " " + w
+		if text_w(test, size) > width and line != "":
+			out.append(line)
+			line = w
+		else:
+			line = test
+	if line != "": out.append(line)
+	return out

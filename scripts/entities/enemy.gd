@@ -26,6 +26,7 @@ var spin := 0.0
 var room := -1
 var dmg_mult := 1.0
 var hpbar := 0.0
+var fell := false
 
 
 func setup(g: Game, id_: String, elite_ := false) -> void:
@@ -35,7 +36,8 @@ func setup(g: Game, id_: String, elite_ := false) -> void:
 	elite = elite_
 	net_id = Net.new_id()
 	setup_body(e.get("spr", id_)) if id_ != "mimic" else _mimic_body()
-	max_hp = float(e.hp) * (1.0 + 0.32 * (game.floor_num - 1)) * (0.8 + 0.2 * game.team_size())
+	mat.set_shader_parameter("lift", float(e.get("lift", 0.0)))
+	max_hp = float(e.hp) * (1.0 + 0.22 * (game.danger - 1)) * (0.8 + 0.2 * game.team_size()) * (1.0 + 0.15 * Session.curse)
 	if elite:
 		max_hp *= 2.4
 		scale = Vector2(1.25, 1.25)
@@ -43,7 +45,7 @@ func setup(g: Game, id_: String, elite_ := false) -> void:
 	elif e.has("tint"):
 		base_tint = Color(Color(e.tint), 0.5)
 	hp = max_hp
-	radius = 7.0 if spr.texture.get_height() > 18 else 6.0
+	radius = 9.0 if float(e.hp) > 85 else (7.0 if spr.texture.get_height() > 18 else 6.0)
 	kb_mult = clampf(40.0 / float(e.hp), 0.45, 1.3) * (0.5 if elite else 1.0)
 	strafe = 1.0 if randf() < 0.5 else -1.0
 	atk_cd = randf_range(0.3, 1.0)
@@ -83,7 +85,7 @@ func _physics_process(d: float) -> void:
 	think -= d
 	if think <= 0.0 or not is_instance_valid(target) or not target.slot.alive:
 		think = randf_range(0.5, 0.9)
-		target = game.nearest_player(position)
+		target = game.pick_target(self)
 	if not target or stagger > 0.0 or frozen > 0.0:
 		vel = Vector2.ZERO
 		if stagger > 0.0 and state == "wind" and not is_boss():
@@ -120,11 +122,11 @@ func go(s: String) -> void:
 
 
 func spd() -> float:
-	return float(e.spd) * speed_mult() * (1.12 if elite else 1.0)
+	return float(e.spd) * speed_mult() * (1.12 if elite else 1.0) * Pace.v("foe")
 
 
 func _toward(p: Vector2, d: float) -> Vector2:
-	if game.dungeon.sees(position, p):
+	if game.dungeon.walkable(position, p):
 		return (p - position).normalized()
 	path_t -= d
 	if path_t <= 0.0 or path.is_empty():
@@ -135,14 +137,25 @@ func _toward(p: Vector2, d: float) -> Vector2:
 	return (path[0] - position).normalized() if not path.is_empty() else Vector2.ZERO
 
 
+## Shield up: blows from the front bounce off. Go round, hit hard, or wait until it swings.
+func guarding(dir: Vector2) -> bool:
+	if not e.get("guard", false) or state in ["act", "rest"] or stagger > 0.0 or frozen > 0.0 or not is_instance_valid(target) or not target:
+		return false
+	return dir.dot((target.position - position).normalized()) < -0.35
+
+
+func wind() -> float:
+	return float(e.wind) * Pace.v("wind")
+
+
 func _brain(d: float) -> void:
 	var to := target.position - position
 	var dist := to.length()
 	var sees := game.dungeon.sees(position, target.position)
 	match state:
 		"chase":
-			var ranged: bool = e.ai in ["shooter", "archer", "bomber", "summoner"]
-			var reach := 24.0
+			var ranged: bool = e.ai in ["shooter", "archer", "bomber", "summoner", "healer"]
+			var reach := float(e.get("reach", 24.0))
 			match e.ai:
 				"charger": reach = 105.0
 				"leaper": reach = 115.0
@@ -150,6 +163,7 @@ func _brain(d: float) -> void:
 				"shooter", "bomber": reach = 135.0
 				"archer": reach = 165.0
 				"summoner": reach = 240.0
+				"healer": reach = 150.0
 			var dir := _toward(target.position, d)
 			if ranged and sees:
 				if dist < 72.0: dir = -to.normalized() * 0.9
@@ -164,9 +178,9 @@ func _brain(d: float) -> void:
 				_on_wind()
 		"wind":
 			vel = vel.lerp(Vector2.ZERO, minf(d * 12.0, 1.0))
-			if e.ai == "archer" and st < e.wind - 0.15:
+			if e.ai == "archer" and st < wind() - 0.15:
 				atk_dir = (target.center() - center()).normalized()
-			if st >= float(e.wind):
+			if st >= wind():
 				has_hit = {}
 				go("act")
 				_on_act()
@@ -182,13 +196,15 @@ func _on_wind() -> void:
 	squash = Vector2(1.2, 0.8)
 	match e.ai:
 		"charger":
-			game.fx.line(position, position + atk_dir * 130.0, Color("ff4a3a"), 9.0, e.wind, true)
+			game.fx.line(position, position + atk_dir * 130.0, Color("ff4a3a"), 9.0, wind(), true)
 		"archer":
 			Sfx.play("bow", 0.4, 0.9)
 		"leaper":
 			jump_to = target.position + target.vel * 0.25
 			if game.dungeon.solid_at(jump_to): jump_to = target.position
-			game.fx.warn(jump_to, 26.0, e.wind + 0.45)
+			game.fx.warn(jump_to, 26.0, wind() + 0.45)
+		"healer":
+			game.fx.ring(position, Color("8fffa0"), 24, 2, 0.6)
 		"summoner":
 			game.fx.ring(position, Color("b45aff"), 30, 3, 0.7)
 			Sfx.play("magic", 0.4, 0.7)
@@ -208,6 +224,8 @@ func _on_act() -> void:
 			for i in n:
 				_fire(atk_dir.rotated((i - (n - 1) / 2.0) * 0.28), 118.0)
 			Sfx.play("fireball", 0.5, 0.9)
+		"healer":
+			_mend()
 		"archer":
 			var p := _fire((target.center() - center()).normalized() if game.dungeon.sees(position, target.position) else atk_dir, 250.0)
 			p.look = "arrow"
@@ -228,13 +246,13 @@ func _on_act() -> void:
 func _act(d: float) -> void:
 	match e.ai:
 		"melee", "slime":
-			var lunge := 210.0 if e.ai == "melee" else 165.0
-			var secs := 0.15 if e.ai == "melee" else 0.3
+			var lunge := float(e.get("lunge", 210.0 if e.ai == "melee" else 165.0)) * lerpf(1.0, Pace.v("foe"), 0.5)
+			var secs := float(e.get("lunge_t", 0.15 if e.ai == "melee" else 0.3))
 			vel = atk_dir * lunge * (1.0 - st / secs) * (0.55 if chill > 0 else 1.0)
 			_contact(17.0 if e.has("weapon") else 9.0)
 			if st >= secs: _rest(randf_range(0.7, 1.3))
 		"charger":
-			vel = atk_dir * 235.0 * (0.6 if chill > 0 else 1.0)
+			vel = atk_dir * 235.0 * (0.6 if chill > 0 else 1.0) * Pace.v("foe")
 			if randf() < d * 40.0: game.fx.dust(position, 1)
 			_contact(10.0)
 			var m := game.dungeon.move(position, vel * d, radius)
@@ -259,11 +277,11 @@ func _act(d: float) -> void:
 				_rest(1.3)
 		_:
 			vel = Vector2.ZERO
-			_rest({"shooter": 1.7, "archer": 1.6, "bomber": 2.3, "summoner": 5.5}.get(e.ai, 1.0))
+			_rest({"shooter": 1.7, "archer": 1.6, "bomber": 2.3, "summoner": 5.5, "healer": 2.6}.get(e.ai, 1.0))
 
 
 func _rest(cd: float) -> void:
-	atk_cd = cd * randf_range(0.85, 1.2)
+	atk_cd = cd * randf_range(0.85, 1.2) * Pace.v("rest")
 	go("rest")
 
 
@@ -281,8 +299,9 @@ func slam(r: float, big := false) -> void:
 func _contact(r: float) -> void:
 	for p: Player in game.living():
 		if not has_hit.has(p) and p.position.distance_to(position + atk_dir * r * 0.5) < r + 4.0:
-			if game.hurt(p, {"dmg": 10.0, "hearts": e.dmg, "dir": atk_dir, "kb": 190.0, "src": self, "elem": "ice" if id == "ice_zombie" else ""}):
+			if game.hurt(p, {"dmg": 10.0, "hearts": e.dmg, "dir": atk_dir, "kb": 190.0, "src": self, "elem": e.get("elem", "")}):
 				has_hit[p] = true
+				if e.get("thief", false): game.pickpocket(p, 6, position)
 
 
 func _fire(dir: Vector2, speed: float) -> Projectile:
@@ -292,14 +311,35 @@ func _fire(dir: Vector2, speed: float) -> Projectile:
 	p.src = self
 	p.hostile = true
 	p.position = center() + dir * 8.0
-	p.vel = dir * speed
+	p.vel = dir * speed * Pace.v("shot")
 	p.hearts = e.dmg
-	p.life = 3.0
+	p.life = 3.4
 	p.kb = 110.0
 	p.col = Color(e.get("shot", "ff8a3a"))
 	p.elem = e.get("elem", "")
 	game.world.add_child(p)
 	return p
+
+
+## Patch up the most hurt friend nearby. Kill these first!
+func _mend() -> void:
+	var worst: Enemy = null
+	var low := 0.95
+	for o: Enemy in game.enemies:
+		if o != self and not o.dead and o.position.distance_to(position) < 130.0 and o.hp / o.max_hp < low:
+			low = o.hp / o.max_hp
+			worst = o
+	if worst:
+		worst.hp = minf(worst.hp + worst.max_hp * (0.35 if not worst.is_boss() else 0.03), worst.max_hp)
+		worst.hpbar = 2.0
+		game.fx.bolt(center(), worst.center(), Color("8fffa0"))
+		game.fx.ring(worst.center(), Color("8fffa0"), 22)
+		game.fx.text(worst.position + Vector2(0, -24), "HEALED", Color("8fffa0"))
+		Sfx.play("potion", 0.35, 0.8)
+	else:
+		for i in int(e.get("shots", 1)):
+			_fire(atk_dir.rotated((i - (int(e.get("shots", 1)) - 1) / 2.0) * 0.28), 110.0)
+		Sfx.play("fireball", 0.5, 0.9)
 
 
 func _separate(d: float) -> void:
@@ -320,7 +360,7 @@ func on_hurt(dir: Vector2, kb: float, stun: float) -> void:
 	stagger = maxf(stagger, 0.16 if not elite else 0.05)
 	if stun > 0.0: stagger = maxf(stagger, stun)
 	flash_col = Color.WHITE
-	flash = 1.0
+	flash = 1.0 if not is_boss() else maxf(flash, 0.45) # four people hitting a boss must not white it out
 	squash = Vector2(0.72, 1.28)
 	hpbar = 2.0
 
@@ -336,10 +376,18 @@ func die(dir: Vector2, power: float) -> void:
 	knock = launch_dir * clampf(power, 140.0, 380.0)
 	if hand: hand.visible = false
 	body.position = Vector2.ZERO
+	if fell: launch = 0.4
 
 
 func _tick_launch(d: float) -> void:
 	launch -= d
+	if fell: # down the hole it goes
+		body.scale = Vector2.ONE * maxf(launch / 0.4, 0.05)
+		body.rotation += spin * d
+		position += Vector2(0, 14) * d
+		queue_redraw()
+		if launch <= 0.0: queue_free()
+		return
 	position = game.dungeon.move(position, knock * d, radius)[0]
 	body.rotation += spin * d
 	flash = 1.0
@@ -376,8 +424,11 @@ func _draw() -> void:
 	draw_set_transform(Vector2.ZERO)
 	if launch > 0.0:
 		return
+	if e.get("guard", false) and is_instance_valid(target) and target and guarding(-(target.position - position).normalized()):
+		var g := (target.position - position).angle()
+		draw_arc(Vector2(0, -7), 11, g - 0.8, g + 0.8, 10, Color(0.75, 0.9, 1.0, 0.7), 2.0)
 	if state == "wind" and e.ai == "archer":
-		draw_line(Vector2(0, -8), Vector2(0, -8) + atk_dir * 150.0 / scale.x, Color(1, 0.3, 0.2, 0.25 + 0.3 * st / e.wind), 1.0)
+		draw_line(Vector2(0, -8), Vector2(0, -8) + atk_dir * 150.0 / scale.x, Color(1, 0.3, 0.2, 0.25 + 0.3 * st / wind()), 1.0)
 	var top := -spr.texture.get_height() - 5.0
 	if state == "wind" and not is_boss():
 		Art.text(self, Vector2(0, top - 1), "!", Color("ff5a4a"), 8, 1)

@@ -141,12 +141,7 @@ class WallDeco extends Node2D:
 		var f := int(t * 7.0) % 3
 		match kind:
 			"torch":
-				draw_rect(Rect2(-2, 0, 4, 8), Art.INK)
-				draw_rect(Rect2(-1, 1, 2, 6), Color("93431f"))
-				var h := [6, 8, 7][f] as int
-				draw_rect(Rect2(-3, -h + 1, 6, h), Color("da4e38"))
-				draw_rect(Rect2(-2, -h + 2, 4, h - 1), Color("f39949"))
-				draw_rect(Rect2(-1, -h + 4, 2, h - 3), Color("fff5c0"))
+				draw_texture(Art.t("wall_torch_anim_f%d" % (int(t * 9.0) % 8)), Vector2(-8, -17))
 			"red", "blue":
 				draw_texture(Art.t("wall_fountain_mid_%s_anim_f%d" % [kind, f]), Vector2(-8, -8))
 				draw_texture(Art.t("wall_fountain_basin_%s_anim_f%d" % [kind, f]), Vector2(-8, 8))
@@ -154,7 +149,7 @@ class WallDeco extends Node2D:
 				draw_texture(Art.t("wall_goo"), Vector2(-8, -8))
 				draw_texture(Art.t("wall_goo_base"), Vector2(-8, 8))
 			_:
-				draw_texture(Art.t("wall_banner_" + kind), Vector2(-8, -8))
+				draw_texture(Art.t("wall_banner_" + kind.trim_suffix("_flag")), Vector2(-8, -8))
 
 
 class Chest extends Node2D:
@@ -168,17 +163,20 @@ class Chest extends Node2D:
 		game = g
 		position = p
 		kind = k
-		g.chests.append(self)
+		g.usables.append(self)
+
+	func can_use(_p: Player) -> bool:
+		return not opened
 
 	func prompt() -> Array:
-		return [] if opened else ["Open", "", Art.CREAM]
+		return ["Open", "", Art.CREAM]
 
-	func open(by: Player) -> void:
+	func use(by: Player) -> void:
 		if opened:
 			return
 		opened = true
 		if kind == "mimic":
-			game.chests.erase(self)
+			game.usables.erase(self)
 			var m := game.spawn_enemy("mimic", position)
 			m.stagger = 0.35
 			game.fx.text(position + Vector2(0, -22), "MIMIC!", Art.RED, 16)
@@ -201,7 +199,7 @@ class Chest extends Node2D:
 		game.fx.ring(position + Vector2(0, -6), Art.GOLD, 40)
 		game.fx.sparks(position + Vector2(0, -8), Art.GOLD, 22, 120)
 		Sfx.play("coins_big")
-		var luck := 0.06 * game.floor_num + (0.1 if by.slot.relics.has("clover") else 0.0)
+		var luck := 0.06 * game.danger + (0.1 if by.slot.relics.has("clover") else 0.0)
 		game.drop_coins(position, game.rng.randi_range(8, 14) * (2 if kind == "gold" else 1))
 		if kind == "gold":
 			game.drop(position, "relic", {"id": Relics.roll(game.rng)})
@@ -226,14 +224,15 @@ class Chest extends Node2D:
 
 
 class Exit extends Node2D:
-	## Stairs between floors, or the vault door that ends the heist.
+	## Stairs between levels, or the vault door that ends the heist.
+	## Step into the circle and press a button to lock in. Nothing happens until everyone still standing has locked in,
+	## and anybody can back out before that.
 	var game: Game
 	var final := false
 	var open := false
+	var count := 0.0
 	var progress := 0.0
-	var radius := 26.0
-	var inside := 0
-	var need := 0
+	var radius := 34.0
 	var t := 0.0
 	var light := PointLight2D.new()
 
@@ -241,7 +240,7 @@ class Exit extends Node2D:
 		game = g
 		position = p
 		final = is_final
-		radius = 40.0 if final else 22.0
+		radius = 44.0 if final else 34.0
 		z_index = -13
 		light.texture = Art.glow
 		light.color = Color("ffe9a8")
@@ -251,46 +250,70 @@ class Exit extends Node2D:
 
 	func activate() -> void:
 		open = true
-		create_tween().tween_property(light, "energy", 1.3, 0.6)
+		create_tween().tween_property(light, "energy", 0.55, 0.6)
 		game.fx.ring(position, Color("ffe9a8"), 70)
 		Sfx.play("gate_open")
+		_sweep(150.0)
+
+	## Keep loot out of the circle, so the use button never has two meanings in here.
+	func _sweep(power: float) -> void:
+		for k in game.pickups:
+			var away := k.position - position
+			if k.wants_button() and away.length() < radius + 12.0 and (k.z <= 0.0 or power > 100.0):
+				if away.length() < 1.0: away = Vector2.from_angle(randf() * TAU)
+				k.vel = away.normalized() * power
+				if power > 100.0:
+					k.vz = 110.0
+					k.z = maxf(k.z, 1.0)
+
+	func holds(p: Player) -> bool:
+		return open and p.position.distance_to(position) < radius
+
+	func wait() -> float:
+		return 3.0 if final and game.living().size() > 1 else 0.7
+
+	func ready_count() -> int:
+		return game.living().filter(func(p: Player) -> bool: return p.locked).size()
+
+	func use(by: Player) -> void:
+		by.lock_in(position)
 
 	func _physics_process(d: float) -> void:
 		t += d
 		queue_redraw()
 		if not open or game.phase == Game.Phase.OVER:
 			return
-		inside = 0
-		need = 0
-		for p: Player in game.living():
-			need += 1
-			if p.position.distance_to(position) < radius:
-				inside += 1
-		# Stairs: anyone can call the lift. Vault door: everybody still breathing has to be in the light.
-		var ok := (inside == need and need > 0) if final else inside > 0
-		var secs := (5.0 if need > 1 else 1.2) if final else 2.4
-		var before := progress
-		progress = clampf(progress + (d / secs if ok else -d * 1.5), 0.0, 1.0)
-		if int(before * 6.0) < int(progress * 6.0):
-			Sfx.play("tick", 0.8, 0.8 + progress * 0.7, 0.0)
+		_sweep(70.0)
+		var crew := game.living()
+		var all_in: bool = not crew.is_empty() and crew.all(func(p: Player) -> bool: return p.locked)
+		# At the vault there's one last breath before the door shuts, in case somebody has second thoughts.
+		var secs := wait()
+		var before := count
+		count = count + d if all_in else 0.0
+		if all_in and int(before * 2.0) < int(count * 2.0):
+			Sfx.play("tick", 0.8, 0.8 + count * 0.25, 0.0)
+		progress = clampf(count / secs, 0.0, 1.0)
 		if progress >= 1.0:
 			open = false
 			game.exit_reached(final)
 
 	func _draw() -> void:
-		if final:
-			pass # the door itself is drawn by VaultDoor
-		elif open:
-			draw_texture_rect(Art.t("floor_ladder"), Rect2(-12, -12, 24, 24), false)
+		if not final and open:
+			draw_texture_rect(Art.t("floor_stairs"), Rect2(-16, -16, 32, 32), false)
+			draw_rect(Rect2(-16, -16, 32, 32), Color("ffe9a8", 0.5), false, 1.0)
 		if not open and progress <= 0.0:
 			return
 		var col := Color("ffe9a8")
 		var pulse := 0.5 + 0.5 * sin(t * 4.0)
-		draw_arc(Vector2.ZERO, radius, 0, TAU, 40, Color(col, 0.35 + 0.3 * pulse), 1.5)
-		draw_circle(Vector2.ZERO, radius, Color(col, 0.07 + 0.05 * pulse))
+		draw_circle(Vector2.ZERO, radius, Color(col, 0.05 + 0.04 * pulse))
+		draw_arc(Vector2.ZERO, radius, 0, TAU, 48, Color(col, 0.35 + 0.25 * pulse), 1.5)
 		if progress > 0.0:
 			draw_arc(Vector2.ZERO, radius, -PI / 2, -PI / 2 + TAU * progress, 48, Color.WHITE, 3.0)
-
+		var crew := game.living() # one stone per hero, lit when they have locked in
+		for i in crew.size():
+			var q := Vector2.from_angle(-PI / 2 + (i - (crew.size() - 1) / 2.0) * 0.32) * (radius + 7.0)
+			draw_circle(q, 4.0, Art.INK)
+			draw_circle(q, 3.0, crew[i].slot.color() if crew[i].locked else Color(crew[i].slot.color(), 0.22))
 
 class VaultDoor extends Node2D:
 	## Drawn in two halves: the lower part behind heroes, the upper part over the wall tops.
@@ -331,3 +354,243 @@ class Merchant extends Node2D:
 		draw_set_transform(Vector2.ZERO)
 		var f := Art.t("doc_idle_anim_f%d" % (int(t * 5) % 4))
 		draw_texture(f, Vector2(-8, -f.get_height()))
+
+
+class Pillar extends Node2D:
+	## Blocks everything. Good for breaking line of sight, or for baiting a charge.
+	func setup(g: Game, c: Vector2i, tint: Color) -> void:
+		position = g.dungeon.pos_of(c) + Vector2(0, 7)
+		g.dungeon.block(c, true)
+		var s := Sprite2D.new()
+		s.texture = Art.t("column")
+		s.offset = Vector2(0, -20)
+		s.modulate = tint
+		add_child(s)
+
+
+class FloorTorch extends Node2D:
+	var t := randf() * 5.0
+	var light := PointLight2D.new()
+
+	func setup(p: Vector2, col: Color) -> void:
+		position = p + Vector2(0, 5)
+		light.texture = Art.glow
+		light.color = col
+		light.texture_scale = 1.5
+		light.energy = 0.7
+		light.position = Vector2(0, -14)
+		add_child(light)
+
+	func _process(d: float) -> void:
+		t += d
+		light.energy = 0.68 + sin(t * 9.0) * 0.05 + sin(t * 23.0) * 0.04
+		queue_redraw()
+
+	func _draw() -> void:
+		draw_set_transform(Vector2.ZERO, 0, Vector2(1, 0.4))
+		draw_circle(Vector2.ZERO, 5, Color(0, 0, 0, 0.35))
+		draw_set_transform(Vector2.ZERO)
+		draw_texture(Art.t("floor_torch_anim_f%d" % (int(t * 9.0) % 8)), Vector2(-8, -27))
+
+
+class Campfire extends Node2D:
+	## The quiet room before the boss. Sit close and it patches everyone up, up to two hearts each.
+	var game: Game
+	var t := 0.0
+	var tick := 0.0
+	var given := {}
+	var light := PointLight2D.new()
+
+	func setup(g: Game, p: Vector2) -> void:
+		game = g
+		position = p
+		light.texture = Art.glow
+		light.color = Color("ffb066")
+		light.texture_scale = 2.6
+		light.position = Vector2(0, -6)
+		add_child(light)
+
+	func _physics_process(d: float) -> void:
+		t += d
+		tick -= d
+		light.energy = 0.95 + sin(t * 8.0) * 0.07 + sin(t * 21.0) * 0.05
+		if randf() < d * 9.0: game.fx.embers(position, Color("ffb04a"))
+		if tick <= 0.0:
+			tick = 0.7
+			for p: Player in game.living():
+				if p.position.distance_to(position) < 44.0 and p.slot.hp < p.slot.max_hp and given.get(p, 0) < 4:
+					given[p] = given.get(p, 0) + 1
+					p.heal(1)
+					Sfx.play("potion", 0.15, 1.6)
+		queue_redraw()
+
+	func _draw() -> void:
+		draw_set_transform(Vector2(0, 2), 0, Vector2(1, 0.45))
+		draw_arc(Vector2.ZERO, 44, 0, TAU, 40, Color(1, 0.75, 0.4, 0.16), 1.5)
+		draw_set_transform(Vector2.ZERO)
+		for k: float in [-0.45, 0.45]:
+			draw_set_transform(Vector2(0, 1), k)
+			draw_rect(Rect2(-9, -2, 18, 5), Art.INK)
+			draw_rect(Rect2(-8, -1, 16, 3), Color("93431f"))
+		draw_set_transform(Vector2(0, -2), 0, Vector2(1.7, 1.7))
+		draw_texture(Art.t("fire_anim_f%d" % (int(t * 10.0) % 8)), Vector2(-8, -14))
+		draw_set_transform(Vector2.ZERO)
+
+
+class Shrine extends Node2D:
+	## Risk and reward: a heart for a relic. Once per hero.
+	var game: Game
+	var used := {}
+	var t := 0.0
+
+	func setup(g: Game, p: Vector2) -> void:
+		game = g
+		position = p
+		g.usables.append(self)
+		var l := PointLight2D.new()
+		l.texture = Art.glow
+		l.color = Color("ff5a5a")
+		l.texture_scale = 1.6
+		l.energy = 0.8
+		add_child(l)
+
+	func can_use(p: Player) -> bool:
+		return not used.has(p) and p.slot.max_hp > 4
+
+	func prompt() -> Array:
+		return ["Blood Shrine", "Lose 1 heart for good, gain a relic", Color("ff7a7a")]
+
+	func use(p: Player) -> void:
+		used[p] = true
+		p.slot.max_hp -= 2
+		p.slot.hp = mini(p.slot.hp, p.slot.max_hp)
+		p.hp = p.slot.hp
+		game.fx.blood(p.position, Vector2.ZERO, Color("c8283a"), 24, 110)
+		game.fx.ring(position, Color("ff5a5a"), 50)
+		Juice.shake(0.35)
+		Sfx.play("bell", 0.6, 0.8)
+		game.drop(position + Vector2(0, 14), "relic", {"id": Relics.roll(game.rng)})
+
+	func _process(d: float) -> void:
+		t += d
+		queue_redraw()
+
+	func _draw() -> void:
+		draw_set_transform(Vector2(0, 1), 0, Vector2(1, 0.4))
+		draw_circle(Vector2.ZERO, 13, Color(0, 0, 0, 0.4))
+		draw_set_transform(Vector2.ZERO)
+		draw_rect(Rect2(-10, -9, 20, 11), Art.INK)
+		draw_rect(Rect2(-9, -8, 18, 9), Color("5a3a44"))
+		draw_rect(Rect2(-9, -8, 18, 3), Color("8a5a62"))
+		draw_texture_rect(Art.t("icon_skullking"), Rect2(-10, -26 + sin(t * 2.0) * 1.5, 20, 16), false)
+
+
+class Altar extends Node2D:
+	## Opt-in fight: three waves and a champion, for a golden chest.
+	var game: Game
+	var room: DungeonGen.Room
+	var used := false
+	var t := 0.0
+
+	func setup(g: Game, p: Vector2, r: DungeonGen.Room) -> void:
+		game = g
+		position = p
+		room = r
+		g.usables.append(self)
+
+	func can_use(_p: Player) -> bool:
+		return not used and game.active == null
+
+	func prompt() -> Array:
+		return ["Ring for a fight", "3 waves and a champion. Golden chest.", Art.GOLD]
+
+	func use(p: Player) -> void:
+		used = true
+		Sfx.play("bell", 0.9)
+		game.start_fight(room, p)
+
+	func _process(d: float) -> void:
+		t += d
+		queue_redraw()
+
+	func _draw() -> void:
+		draw_set_transform(Vector2(0, 1), 0, Vector2(1, 0.4))
+		draw_circle(Vector2.ZERO, 11, Color(0, 0, 0, 0.4))
+		draw_set_transform(Vector2.ZERO)
+		draw_rect(Rect2(-8, -8, 16, 10), Art.INK)
+		draw_rect(Rect2(-7, -7, 14, 8), Color("6b5a48"))
+		var sway := sin(t * 2.5) * 0.12 if not used else 0.0
+		draw_set_transform(Vector2(0, -24), sway)
+		draw_rect(Rect2(-1, 0, 2, 4), Art.INK)
+		draw_colored_polygon(PackedVector2Array([Vector2(-4, 4), Vector2(4, 4), Vector2(6, 13), Vector2(-6, 13)]), Art.INK)
+		draw_colored_polygon(PackedVector2Array([Vector2(-3, 5), Vector2(3, 5), Vector2(5, 12), Vector2(-5, 12)]), Art.GOLD if not used else Color("8a7a50"))
+		draw_set_transform(Vector2.ZERO)
+
+
+class Marker extends Node2D:
+	## Painted at a doorway so you know what kind of room you're choosing.
+	var icon := ""
+	var tint := Color.WHITE
+
+	func setup(p: Vector2, i: String, c: Color) -> void:
+		position = p
+		icon = i
+		tint = c
+		z_index = -14
+
+	func _draw() -> void:
+		draw_circle(Vector2.ZERO, 9, Color(tint, 0.10))
+		draw_arc(Vector2.ZERO, 9, 0, TAU, 24, Color(tint, 0.35), 1.0)
+		var tx := Art.t(icon)
+		draw_texture(tx, -tx.get_size() / 2, Color(1, 1, 1, 0.75))
+
+
+class Zone extends Node2D:
+	## A patch of ground that hurts or heals. Healing doesn't take sides: rivals can stand in it too.
+	var game: Game
+	var kind := "poison" ## poison or heal
+	var radius := 40.0
+	var life := 4.0
+	var hostile := false
+	var src: Actor
+	var dmg := 7.0
+	var tick := 0.0
+	var t := 0.0
+
+	func _ready() -> void:
+		z_index = -12
+		material = Art.unshaded
+
+	func _physics_process(d: float) -> void:
+		t += d
+		life -= d
+		tick -= d
+		if not is_instance_valid(src): src = null
+		if life <= 0.0:
+			queue_free()
+			return
+		var c := Color("8fdc5a") if kind == "poison" else Color("ffe9a8")
+		if randf() < d * radius * 0.5:
+			game.fx.embers(position + Vector2.from_angle(randf() * TAU) * randf() * radius * 0.9, c)
+		if tick <= 0.0:
+			tick = 0.6
+			if kind == "heal":
+				for p: Player in game.living():
+					if p.position.distance_to(position) < radius and p.slot.hp < p.slot.max_hp: p.heal(1)
+				for e: Enemy in game.enemies.duplicate():
+					if e.position.distance_to(position) < radius:
+						game.hurt(e, {"dmg": dmg, "dir": Vector2.ZERO, "kb": 0.0, "src": src, "crit": 0.0, "ranged": true, "quiet": true})
+			else:
+				for a: Actor in game.targets(src, hostile):
+					if a.position.distance_to(position) < radius:
+						game.hurt(a, {"dmg": dmg, "hearts": 1, "dir": Vector2.ZERO, "kb": 0.0, "src": src, "elem": "poison", "crit": 0.0, "ranged": true, "quiet": true})
+		queue_redraw()
+
+	func _draw() -> void:
+		var a := clampf(life * 2.0, 0, 1) * clampf(t * 5.0, 0, 1)
+		var c := Color("8fdc5a") if kind == "poison" else Color("ffe9a8")
+		draw_circle(Vector2.ZERO, radius, Color(c, 0.13 * a))
+		draw_circle(Vector2.ZERO, radius * (0.75 + 0.05 * sin(t * 3.0)), Color(c, 0.09 * a))
+		draw_arc(Vector2.ZERO, radius, 0, TAU, 40, Color(c, 0.6 * a), 1.0)
+		if kind == "heal":
+			draw_texture_rect(Art.t("icon_cross"), Rect2(-10, -8, 20, 16), false, Color(1, 1, 1, 0.5 * a))

@@ -61,7 +61,7 @@ func _physics_process(d: float) -> void:
 	if look == "orb" and randf() < d * 30.0:
 		game.fx.sparks(position, col, 1, 20.0)
 	position += vel * d
-	if not back and game.dungeon.solid_at(position + Vector2(0, 5)):
+	if not back and game.dungeon.opaque_at(position + Vector2(0, 5)):
 		var hit_crate := game.smash_props(position, 9.0, vel.normalized())
 		if look == "axe":
 			_turn()

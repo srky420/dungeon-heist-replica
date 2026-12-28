@@ -1,6 +1,6 @@
 class_name InputSource
 extends RefCounted
-## Turns a device into InputFrames. Add a NetSource beside these when online arrives.
+## Turns a device into InputFrames. NetSource at the bottom is where online players will plug in.
 
 
 static func create(device: String) -> InputSource:
@@ -8,6 +8,8 @@ static func create(device: String) -> InputSource:
 		return BotSource.new()
 	if device == "kb2":
 		return KeysSource.new()
+	if device == "net":
+		return NetSource.new()
 	if device.begins_with("pad"):
 		var s := PadSource.new()
 		s.id = int(device.substr(3))
@@ -23,9 +25,9 @@ func sample(_p: Player) -> InputFrame:
 static func prompt(device: String, action: String) -> String:
 	var set_name := "pad" if device.begins_with("pad") else device
 	var m := {
-		"kbm": {"interact": "E", "attack": "LMB", "special": "RMB", "dash": "SPACE", "potion": "Q", "swap": "F", "drop": "G"},
-		"kb2": {"interact": "ENTER", "attack": ".", "special": "/", "dash": ",", "potion": ";", "swap": "'", "drop": "L"},
-		"pad": {"interact": "Y", "attack": "X", "special": "B", "dash": "A", "potion": "LB", "swap": "RB", "drop": "R3"},
+		"kbm": {"interact": "E", "attack": "LMB", "special": "RMB", "dash": "SPACE", "potion": "Q", "swap": "F", "drop": "G", "cancel": "ESC", "ok": "E", "less": "A"},
+		"kb2": {"interact": "ENTER", "attack": ".", "special": "/", "dash": ",", "potion": ";", "swap": "'", "drop": "L", "cancel": "BKSP", "ok": "ENTER", "less": "LEFT"},
+		"pad": {"interact": "Y", "attack": "X", "special": "B", "dash": "A", "potion": "LB", "swap": "RB", "drop": "R3", "cancel": "B", "ok": "A", "less": "LEFT"},
 	}
 	return m.get(set_name, m["kbm"])[action]
 
@@ -46,6 +48,7 @@ class MouseSource extends InputSource:
 		if key(KEY_Q): f.buttons |= InputFrame.POTION
 		if key(KEY_F) or key(KEY_TAB): f.buttons |= InputFrame.SWAP
 		if key(KEY_G): f.buttons |= InputFrame.DROP
+		if key(KEY_ESCAPE): f.buttons |= InputFrame.CANCEL
 		return f
 
 
@@ -60,6 +63,7 @@ class KeysSource extends InputSource:
 		if key(KEY_SEMICOLON): f.buttons |= InputFrame.POTION
 		if key(KEY_APOSTROPHE): f.buttons |= InputFrame.SWAP
 		if key(KEY_L): f.buttons |= InputFrame.DROP
+		if key(KEY_BACKSPACE): f.buttons |= InputFrame.CANCEL
 		return f
 
 
@@ -77,6 +81,7 @@ class PadSource extends InputSource:
 		if btn(JOY_BUTTON_X) or Input.get_joy_axis(id, JOY_AXIS_TRIGGER_RIGHT) > 0.4: f.buttons |= InputFrame.ATTACK
 		if btn(JOY_BUTTON_A): f.buttons |= InputFrame.DASH
 		if btn(JOY_BUTTON_B) or Input.get_joy_axis(id, JOY_AXIS_TRIGGER_LEFT) > 0.4: f.buttons |= InputFrame.SPECIAL
+		if btn(JOY_BUTTON_B): f.buttons |= InputFrame.CANCEL
 		if btn(JOY_BUTTON_Y): f.buttons |= InputFrame.INTERACT
 		if btn(JOY_BUTTON_LEFT_SHOULDER): f.buttons |= InputFrame.POTION
 		if btn(JOY_BUTTON_RIGHT_SHOULDER): f.buttons |= InputFrame.SWAP
@@ -85,3 +90,14 @@ class PadSource extends InputSource:
 
 	func btn(b: JoyButton) -> bool:
 		return Input.is_joy_button_pressed(id, b)
+
+
+class NetSource extends InputSource:
+	## PLACEHOLDER for online play. The host will put the newest frame from this player's machine in `latest`.
+	var latest := InputFrame.new()
+
+	func receive(packet: PackedByteArray) -> void:
+		latest = InputFrame.unpack(packet)
+
+	func sample(_p: Player) -> InputFrame:
+		return latest

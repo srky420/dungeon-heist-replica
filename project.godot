@@ -23,6 +23,7 @@ Art="*res://scripts/core/art.gd"
 Sfx="*res://scripts/core/sfx.gd"
 Juice="*res://scripts/core/juice.gd"
 Net="*res://scripts/core/net.gd"
+Save="*res://scripts/core/save.gd"
 Session="*res://scripts/core/session.gd"
 
 [display]

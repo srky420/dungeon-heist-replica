@@ -1,49 +1,63 @@
 class_name DungeonGen
 extends RefCounted
-## Builds a floor from a seed. Pure data, no nodes, so the same seed always gives the same dungeon.
-## Rooms sit on a coarse grid. A main path runs start -> boss, then side rooms (treasure, shop, elite) hang off it.
+## Builds a level from a seed. Pure data, no nodes, so the same seed always gives the same dungeon.
+##
+## The shape follows a plan, not chance:  start -> gentle fight -> harder fight -> camp (rest, shop) -> boss
+## Optional rooms (treasure, shrine, challenge) hang off the main path: a detour is always a choice, and it always pays.
 
-const CELL := Vector2i(32, 23)
+const CELL := Vector2i(30, 22)
 const GRID := Vector2i(5, 4)
+enum { ROCK, FLOOR, LEDGE, PIT }
 
 class Room:
 	var id := 0
 	var cell := Vector2i.ZERO
 	var rect := Rect2i()
-	var type := "combat" ## start combat elite treasure shop boss
+	var type := "fight" ## start fight camp boss treasure shrine challenge
+	var tier := 1
 	var links: Array[int] = []
 	var gates: Array = [] ## each: Array[Vector2i] of floor cells across one doorway
-	var depth := 0
+	var side := false
 	var visited := false
 	var cleared := false
 
 	func center() -> Vector2i:
 		return rect.position + rect.size / 2
 
+	func locks() -> bool: ## has gates that can shut
+		return type in ["fight", "boss", "challenge"]
+
 var w := CELL.x * GRID.x + 6
 var h := CELL.y * GRID.y + 8
 var floor_map := PackedByteArray()
 var region := PackedInt32Array() ## room id, or 100+n for corridors, -1 for rock
 var rooms: Array[Room] = []
+var stairs := {} ## cells drawn as steps
+var decor: Array = [] ## [kind, cell, room id] for pillars, crates, spikes and torches
 var corridors := 0
 var rng := RandomNumberGenerator.new()
 
 
+func val(c: Vector2i) -> int:
+	return floor_map[c.y * w + c.x] if c.x >= 0 and c.y >= 0 and c.x < w and c.y < h else ROCK
+
+
 func at(c: Vector2i) -> bool:
-	return c.x >= 0 and c.y >= 0 and c.x < w and c.y < h and floor_map[c.y * w + c.x] == 1
+	return val(c) == FLOOR
 
 
-func generate(seed_value: int, floor_num: int, plan: Dictionary) -> DungeonGen:
+func generate(seed_value: int, plan: Dictionary, last: bool) -> DungeonGen:
 	rng.seed = seed_value
 	floor_map.resize(w * h)
 	region.resize(w * h)
 	region.fill(-1)
-	if plan.path > 0:
-		_layout(plan.path, plan.side)
-	else:
-		_layout(5 + mini(floor_num, 2), 3 + mini(floor_num, 2))
+	var main := ["start"]
+	for i in plan.fights: main.append("fight")
+	if plan.fights > 0: main.append("camp")
+	main.append("boss")
+	_layout(main, plan.side)
 	for r in rooms:
-		_carve_room(r)
+		_carve_room(r, last)
 	var done := {}
 	for r in rooms:
 		for l in r.links:
@@ -56,54 +70,52 @@ func generate(seed_value: int, floor_num: int, plan: Dictionary) -> DungeonGen:
 	return self
 
 
-func _layout(path_len: int, branches: int) -> void:
-	var used := {}
-	var path: Array[Vector2i] = []
-	while path.size() < path_len: # random self-avoiding walk, retried until it fits
-		path = [Vector2i(rng.randi() % GRID.x, rng.randi() % GRID.y)]
-		while path.size() < path_len:
+func _layout(main: Array, side: int) -> void:
+	var dirs: Array[Vector2i] = [Vector2i.RIGHT, Vector2i.LEFT, Vector2i.UP, Vector2i.DOWN]
+	var kinds := ["treasure", "challenge", "shrine"]
+	if main.size() <= 2: kinds = ["treasure"]
+	for attempt in 200: # keep trying until the path and every side room fit
+		rooms.clear()
+		var used := {}
+		var path: Array[Vector2i] = [Vector2i(rng.randi() % GRID.x, rng.randi() % GRID.y)]
+		while path.size() < main.size():
 			var opts: Array[Vector2i] = []
-			for d: Vector2i in [Vector2i.RIGHT, Vector2i.LEFT, Vector2i.UP, Vector2i.DOWN]:
-				var n: Vector2i = path[-1] + d
-				if Rect2i(Vector2i.ZERO, GRID).has_point(n) and not path.has(n):
-					opts.append(n)
-			if opts.is_empty():
-				break
+			for d in dirs:
+				var n := path[-1] + d
+				if Rect2i(Vector2i.ZERO, GRID).has_point(n) and not path.has(n): opts.append(n)
+			if opts.is_empty(): break
 			path.append(opts[rng.randi() % opts.size()])
-	for i in path.size():
-		var r := _add_room(path[i], used)
-		r.depth = i
-		r.type = "start" if i == 0 else ("boss" if i == path.size() - 1 else "combat")
-		if i > 0:
-			_link(rooms[i - 1], r)
-	var kinds := ["treasure", "shop", "elite", "combat", "treasure"]
-	var tries := 0
-	var made := 0
-	while made < branches and tries < 200:
-		tries += 1
-		var from: Room = rooms[rng.randi() % rooms.size()]
-		if from.type in ["boss", "treasure", "shop"]:
-			continue
-		var d: Vector2i = [Vector2i.RIGHT, Vector2i.LEFT, Vector2i.UP, Vector2i.DOWN][rng.randi() % 4]
-		var n := from.cell + d
-		if not Rect2i(Vector2i.ZERO, GRID).has_point(n) or used.has(n):
-			continue
-		var r := _add_room(n, used)
-		r.type = kinds[made]
-		r.depth = from.depth + 1
-		_link(from, r)
-		made += 1
-	for r in rooms: # a few loops, so there is more than one way round
-		for o in rooms:
-			if o.id > r.id and (o.cell - r.cell).length_squared() == 1 and not r.links.has(o.id):
-				if r.type in ["combat", "elite", "start"] and o.type in ["combat", "elite", "start"] and rng.randf() < 0.3:
-					_link(r, o)
+		if path.size() < main.size(): continue
+		var fights := 0
+		for i in path.size():
+			var r := _add_room(path[i], used, main[i])
+			if main[i] == "fight":
+				fights += 1
+				r.tier = mini(fights, 2)
+			if i > 0: _link(rooms[i - 1], r)
+		var pool := kinds.duplicate()
+		var made := 0
+		for t in 60:
+			if made >= side: break
+			var from: Room = rooms[rng.randi() % main.size()]
+			if from.type in ["boss", "camp"]: continue # the camp stays quiet
+			var n := from.cell + dirs[rng.randi() % 4]
+			if not Rect2i(Vector2i.ZERO, GRID).has_point(n) or used.has(n): continue
+			if pool.is_empty(): pool = kinds.duplicate()
+			var kind: String = pool.pop_front()
+			var r := _add_room(n, used, kind)
+			r.side = true
+			r.tier = 2
+			_link(from, r)
+			made += 1
+		if made >= side: return
 
 
-func _add_room(cell: Vector2i, used: Dictionary) -> Room:
+func _add_room(cell: Vector2i, used: Dictionary, type: String) -> Room:
 	var r := Room.new()
 	r.id = rooms.size()
 	r.cell = cell
+	r.type = type
 	used[cell] = r.id
 	rooms.append(r)
 	return r
@@ -114,54 +126,55 @@ func _link(a: Room, b: Room) -> void:
 	b.links.append(a.id)
 
 
-func _carve_room(r: Room) -> void:
-	var size := Vector2i(rng.randi_range(17, 23), rng.randi_range(11, 15))
+var _recent: Array[String] = []
+
+func _pick_fight(tier: int) -> Array:
+	var opts := Rooms.FIGHTS.filter(func(f: Dictionary) -> bool: return f.tier == tier and not _recent.has(f.n))
+	if opts.is_empty(): opts = Rooms.FIGHTS
+	var f: Dictionary = opts[rng.randi() % opts.size()]
+	_recent.append(f.n)
+	return Rooms.mirrored(f.map, rng)
+
+
+func _carve_room(r: Room, last: bool) -> void:
+	var map: Array
 	match r.type:
-		"start", "shop", "treasure": size = Vector2i(rng.randi_range(13, 15), rng.randi_range(9, 11))
-		"boss": size = Vector2i(25, 17)
+		"start": map = Rooms.START
+		"camp": map = Rooms.CAMP
+		"treasure": map = Rooms.TREASURE
+		"shrine": map = Rooms.SHRINE
+		"boss": map = Rooms.VAULT if last else Rooms.mirrored(Rooms.BOSS[rng.randi() % Rooms.BOSS.size()], rng)
+		_: map = _pick_fight(r.tier)
+	var size := Vector2i((map[0] as String).length(), map.size())
 	var c := Vector2i(3, 5) + r.cell * CELL + CELL / 2
-	c += Vector2i(rng.randi_range(-2, 2), rng.randi_range(-1, 1)) if r.type != "boss" else Vector2i.ZERO
+	if r.type != "boss":
+		c += Vector2i(rng.randi_range(-1, 1), rng.randi_range(-1, 1))
 	r.rect = Rect2i(c - size / 2, size)
-	_fill(r.rect, 1, r.id)
-	if r.type in ["start", "shop", "treasure", "boss"]:
-		if r.type == "boss":
-			_cut_corners(r.rect, 2)
-		return
-	match rng.randi() % 7:
-		0: _cut_corners(r.rect, 3)
-		1: # four pillars
-			for p: Vector2i in [Vector2i(4, 3), Vector2i(size.x - 6, 3), Vector2i(4, size.y - 5), Vector2i(size.x - 6, size.y - 5)]:
-				_fill(Rect2i(r.rect.position + p, Vector2i(2, 2)), 0, -1)
-		2: # central block
-			_fill(Rect2i(r.center() - Vector2i(2, 1), Vector2i(5, 3)), 0, -1)
-		3: # two walls
-			_fill(Rect2i(r.rect.position + Vector2i(5, size.y / 2 - 1), Vector2i(3, 2)), 0, -1)
-			_fill(Rect2i(r.rect.position + Vector2i(size.x - 8, size.y / 2 - 1), Vector2i(3, 2)), 0, -1)
-		4:
-			_cut_corners(r.rect, 2)
-			_fill(Rect2i(r.center() - Vector2i(1, 1), Vector2i(2, 2)), 0, -1)
-		5: # L blocks
-			_fill(Rect2i(r.rect.position + Vector2i(4, 3), Vector2i(4, 2)), 0, -1)
-			_fill(Rect2i(r.rect.end - Vector2i(8, 5), Vector2i(4, 2)), 0, -1)
+	for y in size.y:
+		for x in size.x:
+			var p := r.rect.position + Vector2i(x, y)
+			var ch: String = map[y][x]
+			var v := FLOOR
+			match ch:
+				"#": continue
+				"=": v = LEDGE
+				"o": v = PIT
+				"s": stairs[p] = true
+				"P": decor.append(["pillar", p, r.id])
+				"c": decor.append(["crate", p, r.id])
+				"^": decor.append(["spikes", p, r.id])
+				"t": decor.append(["torch", p, r.id])
+			floor_map[p.y * w + p.x] = v
+			region[p.y * w + p.x] = r.id
 
 
-func _cut_corners(r: Rect2i, k: int) -> void:
-	for y in k:
-		for x in k:
-			if x + y < k:
-				for c: Vector2i in [r.position + Vector2i(x, y), Vector2i(r.end.x - 1 - x, r.position.y + y),
-						Vector2i(r.position.x + x, r.end.y - 1 - y), r.end - Vector2i(1 + x, 1 + y)]:
-					_fill(Rect2i(c, Vector2i.ONE), 0, -1)
-
-
-func _fill(r: Rect2i, v: int, reg: int) -> void:
+func _fill(r: Rect2i, reg: int) -> void:
 	for y in range(r.position.y, r.end.y):
 		for x in range(r.position.x, r.end.x):
 			var i := y * w + x
-			if v == 1 and floor_map[i] == 1:
-				continue
-			floor_map[i] = v
-			region[i] = reg
+			if floor_map[i] == ROCK:
+				floor_map[i] = FLOOR
+				region[i] = reg
 
 
 func _carve_corridor(a: Room, b: Room) -> void:
@@ -170,29 +183,19 @@ func _carve_corridor(a: Room, b: Room) -> void:
 	if a.cell.y == b.cell.y:
 		var l := a if a.cell.x < b.cell.x else b
 		var r := b if l == a else a
-		var y1 := l.center().y
-		var y2 := r.center().y
-		var x1 := l.rect.end.x
-		var x2 := r.rect.position.x - 1
-		var mid := (x1 + x2) / 2
-		if absi(y1 - y2) <= 2:
-			y2 = y1
-		_fill(Rect2i(x1, y1 - 1, mid - x1 + 2, 3), 1, reg)
-		_fill(Rect2i(mid - 1, mini(y1, y2) - 1, 3, absi(y1 - y2) + 3), 1, reg)
-		_fill(Rect2i(mid - 1, y2 - 1, x2 - mid + 2, 3), 1, reg)
+		var y := l.center().y # rooms on a row line up within a couple of tiles, so halls stay straight
+		_fill(Rect2i(l.rect.end.x, y - 1, r.rect.position.x - l.rect.end.x, 3), reg)
 	else:
 		var t := a if a.cell.y < b.cell.y else b
 		var m := b if t == a else a
-		var x1 := t.center().x
-		var x2 := m.center().x
-		if absi(x1 - x2) <= 4:
-			x2 = x1
+		var x := t.center().x
 		var y1 := t.rect.end.y
-		var y2 := m.rect.position.y - 1
-		var mid := (y1 + y2) / 2
-		_fill(Rect2i(x1 - 1, y1, 3, mid - y1 + 2), 1, reg)
-		_fill(Rect2i(mini(x1, x2) - 1, mid - 1, absi(x1 - x2) + 3, 3), 1, reg)
-		_fill(Rect2i(x2 - 1, mid - 1, 3, y2 - mid + 2), 1, reg)
+		var y2 := m.rect.position.y
+		_fill(Rect2i(x - 1, y1, 3, y2 - y1), reg)
+		if y2 - y1 >= 5: # long drops become a flight of stairs
+			for k in 3:
+				for dx in [-1, 0, 1]:
+					stairs[Vector2i(x + dx, (y1 + y2) / 2 - 1 + k)] = true
 
 
 func _find_gates(r: Room) -> void:
